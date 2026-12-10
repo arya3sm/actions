@@ -1,0 +1,124 @@
+name: Standard Environment Resolution
+
+on:
+  workflow_call:
+    inputs:
+      target_environment:
+        description: Environment selected for the workflow run
+        required: true
+        type: string
+    outputs:
+      env_name:
+        description: Resolved primary environment name
+        value: ${{ jobs.resolve.outputs.env_name }}
+      suffix:
+        description: Variable and secret suffix for the primary environment
+        value: ${{ jobs.resolve.outputs.suffix }}
+      runner:
+        description: Runner label for the primary environment
+        value: ${{ jobs.resolve.outputs.runner }}
+      dr_env_name:
+        description: Resolved DR environment name, when enabled
+        value: ${{ jobs.resolve.outputs.dr_env_name }}
+      dr_suffix:
+        description: Variable and secret suffix for DR, when enabled
+        value: ${{ jobs.resolve.outputs.dr_suffix }}
+      dr_runner:
+        description: Runner label for DR, when enabled
+        value: ${{ jobs.resolve.outputs.dr_runner }}
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: "Resolve Deployment Environment"
+    runs-on: ubuntu-latest
+    outputs:
+      env_name: ${{ steps.context.outputs.env_name }}
+      suffix: ${{ steps.context.outputs.suffix }}
+      runner: ${{ steps.context.outputs.runner }}
+      dr_env_name: ${{ steps.context.outputs.dr_env_name }}
+      dr_suffix: ${{ steps.context.outputs.dr_suffix }}
+      dr_runner: ${{ steps.context.outputs.dr_runner }}
+    steps:
+      - name: Set Environment Context
+        id: context
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.target_environment }}
+        shell: bash
+        run: |
+          target_environment="$(printf '%s' "$TARGET_ENVIRONMENT" | tr '[:upper:]' '[:lower:]')"
+          dr_env_name=
+          dr_suffix=
+          dr_runner=
+
+          case "$target_environment" in
+            main|prod)
+              env_name=PROD
+              suffix=_PROD
+              runner=mof_stg_runner
+              dr_env_name=PROD_DR
+              dr_suffix=_PROD_DR
+              dr_runner=mof_stg_runner
+              ;;
+            stg)
+              env_name=STG
+              suffix=_STG
+              runner=mof_uat_runner
+              ;;
+            stg2)
+              env_name=STG2
+              suffix=_STG2
+              runner=mof_stg_runner
+              ;;
+            uat)
+              env_name=UAT
+              suffix=_UAT
+              runner=mof_uat_runner
+              ;;
+            qa)
+              env_name=QA
+              suffix=_QA
+              runner=MOF_Runner
+              ;;
+            d2)
+              env_name=D2
+              suffix=_D2
+              runner=MOF_Runner
+              ;;
+            *)
+              env_name=dev
+              suffix=
+              runner=MOF_Runner
+              ;;
+          esac
+
+          {
+            echo "env_name=$env_name"
+            echo "suffix=$suffix"
+            echo "runner=$runner"
+            echo "dr_env_name=$dr_env_name"
+            echo "dr_suffix=$dr_suffix"
+            echo "dr_runner=$dr_runner"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Environment Summary
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.target_environment }}
+          ENV_NAME: ${{ steps.context.outputs.env_name }}
+          RUNNER: ${{ steps.context.outputs.runner }}
+        shell: bash
+        run: |
+          {
+            echo "## Environment"
+            echo ""
+            echo "| Setting | Value |"
+            echo "|---|---|"
+            echo "| Selected target | $TARGET_ENVIRONMENT |"
+            echo "| Resolved environment | $ENV_NAME |"
+            echo "| Runner | $RUNNER |"
+            echo "| Trigger | ${{ github.event_name }} |"
+            echo "| Actor | ${{ github.actor }} |"
+            echo "| Commit | ${{ github.sha }} |"
+          } >> "$GITHUB_STEP_SUMMARY"

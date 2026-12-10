@@ -1,0 +1,143 @@
+name: Standard DR ACR Build
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Runner selected for the DR environment
+        required: true
+        type: string
+      environment_name:
+        description: Protected GitHub Environment for the DR build
+        required: true
+        type: string
+      suffix:
+        description: DR suffix used to select Azure credentials
+        required: true
+        type: string
+      registry:
+        description: DR Azure Container Registry name
+        required: true
+        type: string
+      image_name:
+        description: Container image repository name
+        required: true
+        type: string
+      dockerfile:
+        description: Dockerfile path passed to az acr build
+        required: true
+        type: string
+      build_context:
+        description: ACR build context path
+        required: true
+        type: string
+      image_tag:
+        description: Exact image tag produced by the primary build
+        required: true
+        type: string
+      no_logs:
+        description: Suppress remote build logs and verify the ACR run status
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      digest:
+        description: Digest of the image built in the DR registry
+        value: ${{ jobs.build.outputs.digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: "Build Image in DR ACR"
+    runs-on: ${{ inputs.runner }}
+    environment:
+      name: ${{ inputs.environment_name }}
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
+    env:
+      ACR_NAME: ${{ inputs.registry }}
+      IMAGE_NAME: ${{ inputs.image_name }}
+      DOCKERFILE: ${{ inputs.dockerfile }}
+      BUILD_CONTEXT: ${{ inputs.build_context }}
+      IMAGE_TAG: ${{ inputs.image_tag }}
+      NO_LOGS: ${{ inputs.no_logs }}
+      AZURE_CLIENT_ID: ${{ secrets[format('AZURE_UAMI_CLIENT_ID{0}', inputs.suffix)] }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets[format('AZURE_SUBSCRIPTION_ID{0}', inputs.suffix)] }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate Build Configuration
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('ACR_NAME', 'IMAGE_NAME', 'DOCKERFILE', 'BUILD_CONTEXT', 'IMAGE_TAG', 'AZURE_CLIENT_ID', 'AZURE_SUBSCRIPTION_ID')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Required DR build configuration '$name' is empty."
+            }
+          }
+          if (-not (Test-Path -LiteralPath $env:DOCKERFILE)) {
+            throw "Dockerfile not found: $env:DOCKERFILE"
+          }
+          if (-not (Test-Path -LiteralPath $env:BUILD_CONTEXT -PathType Container)) {
+            throw "Build context not found: $env:BUILD_CONTEXT"
+          }
+
+      - name: Azure Login
+        shell: powershell
+        run: |
+          az login --identity --client-id "$env:AZURE_CLIENT_ID"
+          if ($LASTEXITCODE -ne 0) { throw "DR Azure login failed." }
+          az account set --subscription "$env:AZURE_SUBSCRIPTION_ID"
+          if ($LASTEXITCODE -ne 0) { throw "Setting the DR Azure subscription failed." }
+
+      - name: Build Image in DR ACR
+        shell: powershell
+        run: |
+          $arguments = @(
+            'acr', 'build',
+            '--registry', $env:ACR_NAME,
+            '--image', "$($env:IMAGE_NAME):$($env:IMAGE_TAG)",
+            '--file', $env:DOCKERFILE,
+            '--build-arg', "container_registry=$($env:ACR_NAME)"
+          )
+          if ($env:NO_LOGS -eq 'true') { $arguments += '--no-logs' }
+          $arguments += $env:BUILD_CONTEXT
+          az @arguments
+          if ($LASTEXITCODE -ne 0) { throw "DR ACR image build failed." }
+
+          if ($env:NO_LOGS -eq 'true') {
+            $runId = az acr task list-runs --registry $env:ACR_NAME --top 1 --query "[0].runId" -o tsv
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($runId)) {
+              throw "Could not determine the DR ACR build run ID."
+            }
+            $status = az acr task show-run --registry $env:ACR_NAME --run-id $runId --query status -o tsv
+            if ($LASTEXITCODE -ne 0 -or $status -ne 'Succeeded') {
+              throw "DR ACR build run $runId did not succeed. Status: $status"
+            }
+          }
+
+      - name: Verify DR Image
+        id: verify
+        shell: powershell
+        run: |
+          $ref = "$($env:IMAGE_NAME):$($env:IMAGE_TAG)"
+          $digest = az acr repository show --name $env:ACR_NAME --image $ref --query digest -o tsv
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($digest)) {
+            throw "DR image was not found after the build: $ref"
+          }
+          $utf8NoBom = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "digest=$($digest.Trim())`n", $utf8NoBom)
+
+          $lines = @(
+            "## DR ACR Build - [PASS]"
+            ""
+            "| Setting | Value |"
+            "|---|---|"
+            "| Environment | ${{ inputs.environment_name }} |"
+            "| Registry | $($env:ACR_NAME).azurecr.io |"
+            "| Image | $ref |"
+            "| Digest | $($digest.Trim()) |"
+          )
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")

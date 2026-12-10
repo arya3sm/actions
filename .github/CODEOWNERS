@@ -1,0 +1,35 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  CODEOWNERS — Member of the Firm (EPIC)
+#  Auto-assigned reviewers on PRs. Uses individual GitHub usernames until an
+#  org team is created.
+# ═══════════════════════════════════════════════════════════════════════════
+#
+#  ONSHORE APPROVAL POLICY (STG / STG2)
+#  ───────────────────────────────────
+#  • Onshore SPOC (MANDATORY approver for mof-adb-stg / mof-adb-stg2): @nkramakrishnan-kpmg
+#  • Authorized bypass (STG / STG2 only):                             @hmuthukumar-kpmg
+#
+#  IMPORTANT: CODEOWNERS only declares WHO the owners are. The "mandatory
+#  onshore approval" and "single bypass" behaviour for the mof-adb-stg and
+#  mof-adb-stg2 branches is enforced by BRANCH PROTECTION RULES, which cannot
+#  be expressed in this file. Configure per branch (Settings → Branches):
+#
+#    For mof-adb-stg AND mof-adb-stg2:
+#      • Require a pull request before merging                         = ON
+#      • Require approvals                                             >= 1
+#      • Require review from Code Owners                               = ON
+#      • Allow specified actors to bypass required pull requests       = @hmuthukumar-kpmg
+#        (the ONLY account permitted to merge without onshore approval)
+#      • On these two branches, the DataEngineering owner entry below must
+#        resolve to ONLY @nkramakrishnan-kpmg so his onshore approval is
+#        MANDATORY (any-one-of a multi-owner list would NOT force it).
+# ═══════════════════════════════════════════════════════════════════════════
+
+# ── DataEngineering — day-to-day reviewers (dev / qa / uat) ──────────────────
+/DataEngineering/                              @harshilpanchal-kpmg @hmuthukumar-kpmg @nkramakrishnan-kpmg
+
+# ── CI/CD control plane — onshore SPOC gates every environment deployment ────
+/.github/workflows/DataEngineering-CD.yml      @nkramakrishnan-kpmg @hmuthukumar-kpmg
+/.github/workflows/DataEngineering-CI.yml      @nkramakrishnan-kpmg @hmuthukumar-kpmg
+/DataEngineering/AzureDatabrick/config/        @nkramakrishnan-kpmg @hmuthukumar-kpmg
+/DataEngineering/AzureDatabrick/cicd/          @nkramakrishnan-kpmg @hmuthukumar-kpmg
