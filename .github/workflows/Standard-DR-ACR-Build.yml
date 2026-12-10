@@ -31,6 +31,11 @@ on:
         description: ACR build context path
         required: true
         type: string
+      context_before_build_arg:
+        description: Pass the source location before the build argument option
+        required: false
+        type: boolean
+        default: false
       image_tag:
         description: Exact image tag produced by the primary build
         required: true
@@ -61,6 +66,7 @@ jobs:
       IMAGE_NAME: ${{ inputs.image_name }}
       DOCKERFILE: ${{ inputs.dockerfile }}
       BUILD_CONTEXT: ${{ inputs.build_context }}
+      CONTEXT_BEFORE_BUILD_ARG: ${{ inputs.context_before_build_arg }}
       IMAGE_TAG: ${{ inputs.image_tag }}
       NO_LOGS: ${{ inputs.no_logs }}
       AZURE_CLIENT_ID: ${{ secrets[format('AZURE_UAMI_CLIENT_ID{0}', inputs.suffix)] }}
@@ -96,13 +102,15 @@ jobs:
         shell: powershell
         run: |
           $arguments = @(
-            'acr', 'build', $env:BUILD_CONTEXT,
+            'acr', 'build',
             '--registry', $env:ACR_NAME,
             '--image', "$($env:IMAGE_NAME):$($env:IMAGE_TAG)",
-            '--file', $env:DOCKERFILE,
-            '--build-arg', "container_registry=$($env:ACR_NAME)"
+            '--file', $env:DOCKERFILE
           )
+          if ($env:CONTEXT_BEFORE_BUILD_ARG -eq 'true') { $arguments += $env:BUILD_CONTEXT }
+          $arguments += @('--build-arg', "container_registry=$($env:ACR_NAME)")
           if ($env:NO_LOGS -eq 'true') { $arguments += '--no-logs' }
+          if ($env:CONTEXT_BEFORE_BUILD_ARG -ne 'true') { $arguments += $env:BUILD_CONTEXT }
           az @arguments
           if ($LASTEXITCODE -ne 0) { throw "DR ACR image build failed." }
 

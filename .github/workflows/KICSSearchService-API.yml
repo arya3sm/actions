@@ -312,6 +312,7 @@ jobs:
       image_name: ${{ vars.IMAGE_NAME_KICSSearchService }}
       dockerfile: Api/KPMG.MOF.KICSSearchService.API/Dockerfile
       build_context: Api
+      context_before_build_arg: true
       base_version: '1.0'
     secrets: inherit
 
@@ -480,6 +481,7 @@ jobs:
       image_name: ${{ vars.IMAGE_NAME_KICSSearchService }}
       dockerfile: Api/KPMG.MOF.KICSSearchService.API/Dockerfile
       build_context: Api
+      context_before_build_arg: true
       image_tag: ${{ needs.acr-build.outputs.image_tag }}
     secrets: inherit
   deploy-dr-aca:
