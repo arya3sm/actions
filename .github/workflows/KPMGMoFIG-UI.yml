@@ -6,17 +6,25 @@ permissions:
   actions: read            # required by upload-sarif@v4's internal get-workflow-run call
 
 on:
-  workflow_call:
-    inputs:
-      environment:
-        description: Target environment selected by the deployment sequence
-        required: false
-        type: string
+  push:
+    branches:
+      - dev
+      - d2
+      - QA
+      - UAT
+      - STG
+      - STG2
+      - PROD
+      - main
+    paths:
+      - 'FrontEnd/KPMG.MoF.IG.UI/**'
+      - '.github/workflows/KPMGMoFIG-UI.yml'
   workflow_dispatch:
     inputs:
       environment:
-        description: Target environment for this service deployment
+        description: 'Target Environment'
         required: true
+        default: 'dev'
         type: choice
         options: [dev, d2, QA, UAT, STG, STG2, PROD]
 

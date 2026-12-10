@@ -60,12 +60,12 @@ jobs:
               runner=mof_stg_runner
               dr_env_name=PROD_DR
               dr_suffix=_PROD_DR
-              dr_runner=mof_stg_runner
+              dr_runner=mof_dr_runner
               ;;
             stg)
               env_name=STG
               suffix=_STG
-              runner=mof_uat_runner
+              runner=mof_stg_runner
               ;;
             stg2)
               env_name=STG2

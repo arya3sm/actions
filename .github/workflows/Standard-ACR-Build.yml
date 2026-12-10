@@ -102,18 +102,16 @@ jobs:
         env:
           IMAGE_TAG: ${{ steps.tag.outputs.image_tag }}
         run: |
-          # Pass the source location as an explicit positional argument. Keeping
-          # it separate from the option list ensures Azure CLI always receives
-          # the required <SOURCE_LOCATION> argument.
-          $buildArgs = @(
-            'acr', 'build', $env:BUILD_CONTEXT,
+          $arguments = @(
+            'acr', 'build',
             '--registry', $env:ACR_NAME,
             '--image', "$($env:IMAGE_NAME):$($env:IMAGE_TAG)",
             '--file', $env:DOCKERFILE,
             '--build-arg', "container_registry=$($env:ACR_NAME)"
           )
-          if ($env:NO_LOGS -eq 'true') { $buildArgs += '--no-logs' }
-          az @buildArgs
+          if ($env:NO_LOGS -eq 'true') { $arguments += '--no-logs' }
+          $arguments += $env:BUILD_CONTEXT
+          az @arguments
           if ($LASTEXITCODE -ne 0) { throw "ACR image build failed." }
 
           if ($env:NO_LOGS -eq 'true') {
