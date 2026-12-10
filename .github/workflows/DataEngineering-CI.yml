@@ -1,0 +1,1006 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+#  DataEngineering — Continuous Integration (PR Validation)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+#  PIPELINE STRUCTURE:
+#    Job 1 — Prerequisite:         Detect changes, resolve environment
+#    Job 2 — Mend Scan:            Mend SCA (opt-in per env)
+#    Job 3 — Create Fortify Pkg:   ScanCentral package (opt-in per env)
+#    Job 4 — Fortify Scan:         ScanCentral SAST + SARIF to GitHub Security
+#    Job 5 — Validate & Plan:      Syntax check, categorize changes, post PR comment
+#    Job 6 — Security Summary:     Aggregate scan results
+#
+#  RUNNERS:
+#    Prerequisite / Validate & Plan / Security Summary : mof_runner
+#    Mend Scan / Create Fortify Package                : windows-latest
+#    Fortify Scan                                      : Fortify-Runner
+#
+#  SECURITY SCANS (run HERE in CI, NOT in CD):
+#    Mend SCA     — opt-in via vars.RUN_MEND_DATAENGINEERING_<ENV> == 'true'
+#    Fortify SAST — opt-in via vars.RUN_FOD_DATAENGINEERING_<ENV> == 'true'
+#    Scan results are uploaded to GitHub Advanced Security (code scanning).
+#
+#  WHAT IT DOES NOT DO:
+#    - Does NOT deploy anything
+#    - Does NOT connect to Databricks
+#    - Does NOT run notebooks
+# ═══════════════════════════════════════════════════════════════════════════════
+
+name: DataEngineering-CI
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+  actions: read
+
+on:
+  # Push/merge to a target branch → Fortify scan + SARIF upload run with the
+  # BRANCH as the analysis ref, so Code scanning logs results against the branch
+  # (GitHub Advanced Security). PR runs only ever attach alerts to the PR.
+  push:
+    branches: [mof-adb-dev, mof-adb-qa, mof-adb-uat, mof-adb-uat2, mof-adb-stg, mof-adb-stg2, mof-adb-prod]
+    paths:
+      - 'DataEngineering/AzureDatabrick/**'
+      - '.github/workflows/DataEngineering-CI.yml'
+      - '!DataEngineering/AzureDatabrick/README.md'
+      - '!DataEngineering/AzureDatabrick/.gitignore'
+      - '!DataEngineering/AzureDatabrick/documentation/**'
+  pull_request:
+    branches: [mof-adb-dev, mof-adb-qa, mof-adb-uat, mof-adb-uat2, mof-adb-stg, mof-adb-stg2, mof-adb-prod]
+    paths:
+      - 'DataEngineering/AzureDatabrick/**'
+      - '.github/workflows/DataEngineering-CI.yml'
+      - '!DataEngineering/AzureDatabrick/README.md'
+      - '!DataEngineering/AzureDatabrick/.gitignore'
+      - '!DataEngineering/AzureDatabrick/documentation/**'
+  workflow_dispatch:
+    inputs:
+      base_branch:
+        description: 'Base branch to diff against (simulates the PR base_ref for a manual run)'
+        required: true
+        default: 'mof-adb-dev'
+        type: choice
+        options: [mof-adb-dev, mof-adb-qa, mof-adb-uat, mof-adb-uat2, mof-adb-stg, mof-adb-stg2, mof-adb-prod]
+
+concurrency:
+  group: dataengineering-ci-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: true
+  FORTIFY_SCA_VERSION: '24.4.1'
+  CODE_FOLDER: 'DataEngineering/AzureDatabrick'
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  JOB 1: PREREQUISITE
+# ═══════════════════════════════════════════════════════════════════════════════
+jobs:
+  prerequisite:
+    name: "1. Prerequisite"
+    runs-on: mof_runner
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      has_changes: ${{ steps.detect.outputs.has_changes }}
+      has_py_changes: ${{ steps.detect.outputs.has_py_changes }}
+      target_env: ${{ steps.detect.outputs.target_env }}
+      suffix: ${{ steps.detect.outputs.suffix }}
+      added_count: ${{ steps.detect.outputs.added_count }}
+      modified_count: ${{ steps.detect.outputs.modified_count }}
+      deleted_count: ${{ steps.detect.outputs.deleted_count }}
+
+    steps:
+      - name: "1.0.1 Clean stale git refs from previous runs"
+        timeout-minutes: 5
+        run: |
+          Write-Host "Cleaning stale git refs (self-hosted runner)..."
+          if (Test-Path ".git") {
+            # LOCAL-ONLY cleanup - no git network commands (they can hang on the
+            # runner waiting for credentials before checkout sets up auth).
+            # Stale + case-colliding remote refs (origin/Dev vs origin/dev on Windows'
+            # case-insensitive FS) cause 'cannot lock ref' failures; clear refs + locks.
+            Remove-Item ".git/refs/remotes/*" -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item ".git/packed-refs" -Force -ErrorAction SilentlyContinue
+            Get-ChildItem ".git" -Filter "*.lock" -File -Force -ErrorAction SilentlyContinue |
+              ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+            foreach ($d in @(".git/refs", ".git/logs")) {
+              if (Test-Path $d) {
+                Get-ChildItem $d -Recurse -Filter "*.lock" -Force -ErrorAction SilentlyContinue |
+                  ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+              }
+            }
+            Write-Host "  Cleared remote refs + packed-refs + ref locks (local only)."
+          } else {
+            Write-Host "  No .git yet (fresh workspace) - nothing to clean."
+          }
+          $global:LASTEXITCODE = 0
+        shell: pwsh
+        continue-on-error: true
+
+      - name: "1.1 Checkout PR"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+
+      - name: "1.2 Detect changes and resolve environment"
+        id: detect
+        run: |
+          $eventName = "${{ github.event_name }}"
+          if ($eventName -eq 'push') {
+            # On push/merge there is no PR base_ref; the branch is github.ref_name.
+            $baseBranch = "${{ github.ref_name }}"
+          } else {
+            $baseBranch = "${{ github.base_ref || inputs.base_branch }}"
+          }
+
+          # ── Resolve target environment ──────────────────────────────────
+          $envMap = @{
+            "mof-adb-dev"  = "DEV"
+            "mof-adb-qa"   = "QA"
+            "mof-adb-uat"  = "UAT"
+            "mof-adb-uat2" = "UAT2"
+            "mof-adb-stg"  = "STG"
+            "mof-adb-stg2" = "STG2"
+            "mof-adb-prod" = "PROD"
+          }
+          $targetEnv = $envMap[$baseBranch]
+          if (-not $targetEnv) { $targetEnv = "UNKNOWN" }
+
+          # ── Resolve security variable suffix ────────────────────────────
+          if ($targetEnv -eq "DEV") {
+            $suffix = ""
+          } elseif ($targetEnv -in @("QA","UAT","UAT2","STG","STG2","PROD")) {
+            $suffix = "_$targetEnv"
+          } else {
+            $suffix = ""
+          }
+
+          # ── Resolve the diff range (event-aware) ────────────────────────
+          if ($eventName -eq 'push') {
+            # Diff the pushed commit(s). This run's SARIF is associated with the
+            # branch, so Code scanning logs the results on the branch itself.
+            $diffBase = "HEAD~1"
+            if (-not (git rev-parse --verify "HEAD~1" 2>$null)) { $diffBase = "HEAD" }
+            Write-Host "Push on branch '$baseBranch' - diffing $diffBase..HEAD"
+            $diffOutput = git diff --name-status $diffBase HEAD -- "DataEngineering/AzureDatabrick/"
+          } else {
+            Write-Host "Fetching base branch: origin/$baseBranch"
+            git fetch origin $baseBranch --quiet 2>&1 | Out-Null
+            if (-not (git rev-parse --verify "origin/$baseBranch" 2>$null)) {
+              Write-Host "ERROR: origin/$baseBranch not found after fetch"
+              exit 1
+            }
+            Write-Host "Base ref resolved: $(git rev-parse --short origin/$baseBranch)"
+            $diffOutput = git diff --name-status "origin/$baseBranch" HEAD -- "DataEngineering/AzureDatabrick/"
+          }
+
+          $added = @()
+          $modified = @()
+          $deleted = @()
+
+          foreach ($line in $diffOutput) {
+            if ($line -match '^(A|M|D|R\d*)\t(.+)$') {
+              $status = $matches[1]
+              $file = $matches[2]
+              switch -Wildcard ($status) {
+                'A'  { $added += $file }
+                'M'  { $modified += $file }
+                'D'  { $deleted += $file }
+                'R*' { $modified += $file }
+              }
+            }
+          }
+
+          $allFiles = @() + $added + $modified + $deleted
+          $pyFiles = $allFiles | Where-Object { $_ -match '\.py$' }
+          $hasChanges = ($allFiles.Count -gt 0).ToString().ToLower()
+          $hasPyChanges = ($pyFiles.Count -gt 0).ToString().ToLower()
+
+          # On push, always run the scans so the branch is (re)scanned and logged
+          # in Code scanning even when the merge commit shows no first-parent diff.
+          if ($eventName -eq 'push') { $hasChanges = "true" }
+
+          Write-Host "═══════════════════════════════════════════════════"
+          Write-Host "  PREREQUISITE — CHANGE DETECTION"
+          Write-Host "═══════════════════════════════════════════════════"
+          Write-Host "  Target branch: $baseBranch"
+          Write-Host "  Target env:    $targetEnv"
+          Write-Host "  Added:         $($added.Count) file(s)"
+          Write-Host "  Modified:      $($modified.Count) file(s)"
+          Write-Host "  Deleted:       $($deleted.Count) file(s)"
+          Write-Host "  Total files:   $($allFiles.Count)"
+          Write-Host "  Python files:  $($pyFiles.Count)"
+          Write-Host "═══════════════════════════════════════════════════"
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "has_changes=$hasChanges"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "has_py_changes=$hasPyChanges"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "target_env=$targetEnv"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "suffix=$suffix"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "added_count=$($added.Count)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "modified_count=$($modified.Count)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "deleted_count=$($deleted.Count)"
+
+      - name: "1.3 Prerequisite summary"
+        run: |
+          @"
+          ## 1. Prerequisite :white_check_mark:
+
+          | Setting | Value |
+          |---------|-------|
+          | **Target Environment** | ``${{ steps.detect.outputs.target_env }}`` |
+          | **Security Suffix** | ``${{ steps.detect.outputs.suffix }}`` |
+          | **Target Branch** | ``${{ github.base_ref || inputs.base_branch || github.ref_name }}`` |
+          | **Has Changes** | ``${{ steps.detect.outputs.has_changes }}`` |
+          | **Has Python Changes** | ``${{ steps.detect.outputs.has_py_changes }}`` |
+          | **Files Added** | ``${{ steps.detect.outputs.added_count }}`` |
+          | **Files Modified** | ``${{ steps.detect.outputs.modified_count }}`` |
+          | **Files Deleted** | ``${{ steps.detect.outputs.deleted_count }}`` |
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  #  JOB 2: MEND SCAN (SCA)
+  # ═══════════════════════════════════════════════════════════════════════════
+  Mend-Scan:
+    name: "2. Mend Scan (SCA)"
+    needs: prerequisite
+    # Push / workflow_dispatch only — PRs run fast validation; scans run once on
+    # merge so results log against the branch (no duplicate SAST per change).
+    if: github.event_name != 'pull_request' && needs.prerequisite.outputs.has_changes == 'true' && vars[format('RUN_MEND_DATAENGINEERING{0}', needs.prerequisite.outputs.suffix)] == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: "2.1 Checkout"
+        uses: actions/checkout@v4
+
+      - name: "2.2 Set up JDK 17"
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: "2.3 Download Mend Unified Agent"
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/whitesource/unified-agent-distribution/releases/latest/download/wss-unified-agent.jar" -OutFile "wss-unified-agent.jar"
+
+      - name: "2.4 Run Mend SCA scan"
+        shell: pwsh
+        run: |
+          java -jar wss-unified-agent.jar `
+            -c wss-unified-agent.config `
+            -d "${{ env.CODE_FOLDER }}" `
+            -product "Audit" `
+            -project "MOTFDataEngineering" `
+            -userKey "${{ secrets.MEND_SCAN_TOKEN }}"
+
+  # ═════════════════════════════════════════════════════════════════════════════════
+  #  JOB 3: CREATE FORTIFY PACKAGE
+  # ═════════════════════════════════════════════════════════════════════════════════
+  Create-Fortify-Package:
+    name: "3. Create Fortify Package"
+    needs: prerequisite
+    # Push / workflow_dispatch only (see Mend-Scan note).
+    if: github.event_name != 'pull_request' && needs.prerequisite.outputs.has_changes == 'true' && vars[format('RUN_FOD_DATAENGINEERING{0}', needs.prerequisite.outputs.suffix)] == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: "3.1 Checkout"
+        uses: actions/checkout@v4
+
+      - name: "3.2 Set up JDK 17"
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: "3.3 Download ScanCentral client"
+        shell: pwsh
+        run: |
+          $ver = "${{ env.FORTIFY_SCA_VERSION }}"
+          $url = "https://tools.fortify.com/scancentral/Fortify_ScanCentral_Client_${ver}_x64.zip"
+          Invoke-WebRequest -Uri $url -OutFile "scancentral.zip"
+          Expand-Archive -Path "scancentral.zip" -DestinationPath "scancentral" -Force
+
+      - name: "3.4 Create Fortify package"
+        shell: pwsh
+        run: |
+          $sc = Join-Path (Resolve-Path "scancentral").Path "bin\scancentral.bat"
+          cd "${{ env.CODE_FOLDER }}"
+          & $sc package -bt none -o "$env:GITHUB_WORKSPACE\package.zip"
+
+      - name: "3.5 Upload package artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: DataEngineering-package
+          path: package.zip
+          retention-days: 1
+
+  # ═════════════════════════════════════════════════════════════════════════════════
+  #  JOB 4: FORTIFY SCAN (SAST)
+  # ═════════════════════════════════════════════════════════════════════════════════
+  Fortify-Scan:
+    name: "4. Fortify Scan (SAST)"
+    needs: [prerequisite, Create-Fortify-Package]
+    # Push / workflow_dispatch only (see Mend-Scan note).
+    if: github.event_name != 'pull_request' && needs.prerequisite.outputs.has_changes == 'true' && vars[format('RUN_FOD_DATAENGINEERING{0}', needs.prerequisite.outputs.suffix)] == 'true'
+    runs-on: Fortify-Runner
+    defaults:
+      run:
+        shell: powershell
+    env:
+      APP_VERSION_ID: ${{ secrets.FORTIFY_DATAENGINEERING_VERSION_ID }}
+      FORTIFY_TOKEN: ${{ secrets.FORTIFY_TOKEN }}
+      FORTIFY_SSC_URL: ${{ vars.FORTIFY_CLIENT_URL || 'https://fortify.us.kworld.kpmg.com/ssc' }}
+      SCANCENTRAL_CTRL_URL: ${{ vars.SCANCENTRAL_CTRL_URL || 'https://fortifyscan.us.kworld.kpmg.com/scancentral-ctrl/' }}
+      TARGET_ENV: ${{ needs.prerequisite.outputs.target_env }}
+    steps:
+      - name: "4.1 Checkout"
+        uses: actions/checkout@v4
+
+      - name: "4.2 Download package artifact"
+        uses: actions/download-artifact@v4
+        with:
+          name: DataEngineering-package
+          path: .
+
+      - name: "4.3 Submit ScanCentral SAST scan (Async)"
+        id: scancentral_step
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = scancentral -sscurl $env:FORTIFY_SSC_URL -ssctoken $env:FORTIFY_TOKEN start -package package.zip -upload -uptoken $env:FORTIFY_TOKEN -versionid $env:APP_VERSION_ID
+          $output | ForEach-Object { Write-Host $_ }
+          $line = ($output | findstr /i /C:"Submitted job and received token:")
+          if (-not $line) { throw "Could not find ScanCentral job token in command output." }
+          $TOKEN = $line -replace '^.*Submitted job and received token:\s*', ''
+          $TOKEN = $TOKEN.Trim()
+          if ([string]::IsNullOrWhiteSpace($TOKEN)) { throw "ScanCentral job token is empty." }
+          Write-Host "ScanCentral job token received: $TOKEN"
+          "job_token=$TOKEN" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: "4.4 Wait for Job Completion"
+        id: wait_step
+        if: success()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $TOKEN = '${{ steps.scancentral_step.outputs.job_token }}'
+          if ([string]::IsNullOrWhiteSpace($TOKEN)) { throw "ScanCentral job token is empty." }
+          while ($true) {
+            $output = scancentral -url $env:SCANCENTRAL_CTRL_URL status -token $TOKEN
+            $output | ForEach-Object { Write-Host $_ }
+            $line = ($output | findstr /i /C:"Job status:")
+            $STATUS = $line -replace '^.*Job status:\s*', ''
+            $STATUS = $STATUS.Trim()
+            Write-Host "Current SCAN JOB Status: $STATUS"
+            if ($STATUS -match 'COMPLETED') {
+              Write-Host "Scan completed. Waiting for SSC upload..."
+              while ($true) {
+                $output2 = scancentral -url $env:SCANCENTRAL_CTRL_URL status -token $TOKEN
+                $output2 | ForEach-Object { Write-Host $_ }
+                $line2 = ($output2 | findstr /i /C:"SSC upload status:")
+                $UPLOADSTATUS = $line2 -replace '^.*SSC upload status:\s*', ''
+                $UPLOADSTATUS = $UPLOADSTATUS.Trim()
+                Write-Host "Current FPR UPLOAD Status: $UPLOADSTATUS"
+                if ($UPLOADSTATUS -match 'COMPLETED') {
+                  Write-Host "SCANCENTRAL JOB DONE"
+                  break
+                } elseif ($UPLOADSTATUS -match 'FAILED|CANCELED') {
+                  throw "FPR UPLOAD Error. Status: $UPLOADSTATUS"
+                }
+                Start-Sleep -Seconds 30
+              }
+              break
+            } elseif ($STATUS -match 'FAILED') {
+              throw "SCAN Job Error. Status: $STATUS"
+            } elseif ($STATUS -match 'CANCELED') {
+              throw "SCAN Job CANCELED. Status: $STATUS"
+            }
+            Start-Sleep -Seconds 30
+          }
+
+      - name: "4.5 Export SSC Results to SARIF"
+        id: export_sarif
+        if: success()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          fcli ssc session login --url $env:FORTIFY_SSC_URL --token $env:FORTIFY_TOKEN
+          try {
+            fcli ssc action run github-sast-report --appversion $env:APP_VERSION_ID -f fortify-results.sarif
+            if ($LASTEXITCODE -ne 0) { throw "FCLI SARIF export failed with exit code $LASTEXITCODE" }
+          } finally {
+            fcli ssc session logout
+          }
+          if (-not (Test-Path "fortify-results.sarif")) { throw "fortify-results.sarif was not created." }
+
+      - name: "4.6 Fix SARIF file paths"
+        if: success()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sarifPath = Join-Path $env:GITHUB_WORKSPACE "fortify-results.sarif"
+          $prefix = "${{ env.CODE_FOLDER }}"
+          if (-not (Test-Path -LiteralPath $sarifPath)) { throw "SARIF file not found at '$sarifPath'." }
+          $prefix = $prefix -replace '\\','/'
+          if (-not $prefix.EndsWith('/')) { $prefix += '/' }
+          $sarif = Get-Content -LiteralPath $sarifPath -Raw | ConvertFrom-Json
+          function Prefix-ArtifactLocationUris {
+            param([Parameter(Mandatory)] $Node, [Parameter(Mandatory)][string] $Prefix)
+            if ($null -eq $Node) { return }
+            if ($Node.PSObject.Properties.Name -contains 'artifactLocation') {
+              $al = $Node.artifactLocation
+              if ($null -ne $al -and ($al.PSObject.Properties.Name -contains 'uri')) {
+                $u = [string]$al.uri
+                if (-not [string]::IsNullOrWhiteSpace($u)) {
+                  $uNorm = $u -replace '\\','/'
+                  if ($uNorm -notmatch '^[a-zA-Z][a-zA-Z0-9+\-.]*:') {
+                    $rel = $uNorm -replace '^\./', ''
+                    $rel = $rel -replace '^\.\x5c', ''
+                    $rel = $rel.TrimStart('/')
+                    $prefixNoLead = $Prefix.TrimStart('/')
+                    if (-not $rel.StartsWith($prefixNoLead)) {
+                      $al.uri = $Prefix + $rel
+                    } else {
+                      $al.uri = '/' + $rel
+                    }
+                  } else {
+                    $al.uri = $uNorm
+                  }
+                }
+              }
+            }
+            foreach ($prop in $Node.PSObject.Properties) {
+              $val = $prop.Value
+              if ($null -eq $val) { continue }
+              if ($val -is [System.Collections.IEnumerable] -and -not ($val -is [string])) {
+                foreach ($item in $val) {
+                  if ($null -ne $item -and $item.PSObject) { Prefix-ArtifactLocationUris -Node $item -Prefix $Prefix }
+                }
+              } elseif ($val.PSObject) {
+                Prefix-ArtifactLocationUris -Node $val -Prefix $Prefix
+              }
+            }
+          }
+          Prefix-ArtifactLocationUris -Node $sarif -Prefix $prefix
+          $json = $sarif | ConvertTo-Json -Depth 100
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($sarifPath, $json, $utf8NoBom)
+          Get-Content -LiteralPath $sarifPath -Raw | ConvertFrom-Json | Out-Null
+          Write-Host "SARIF JSON validation succeeded after rewrite."
+
+      - name: "4.7 Set SARIF Tool Name for Pipeline Grouping"
+        if: success()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sarifPath = Join-Path $env:GITHUB_WORKSPACE "fortify-results.sarif"
+          if (-not (Test-Path -LiteralPath $sarifPath)) { throw "SARIF file not found at '$sarifPath'." }
+          $sarif = Get-Content -LiteralPath $sarifPath -Raw | ConvertFrom-Json
+          foreach ($run in $sarif.runs) {
+            if ($run.tool -and $run.tool.driver) {
+              $run.tool.driver.name = "Fortify SCA - DataEngineering"
+            }
+          }
+          $json = $sarif | ConvertTo-Json -Depth 100
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($sarifPath, $json, $utf8NoBom)
+          Write-Host "SARIF tool name set to: Fortify SCA - DataEngineering"
+
+      - name: "4.8 Upload SARIF to GitHub Advanced Security"
+        uses: github/codeql-action/upload-sarif@v4
+        if: success()
+        with:
+          sarif_file: fortify-results.sarif
+          category: DataEngineering-${{ needs.prerequisite.outputs.target_env }}
+
+  # ═════════════════════════════════════════════════════════════════════════════════
+  #  JOB 5: VALIDATE & PLAN
+  # ═════════════════════════════════════════════════════════════════════════════════
+  validate-and-plan:
+    name: "5. Validate & Plan"
+    needs: [prerequisite, Mend-Scan, Fortify-Scan]
+    # PR-only: the deployment-plan comment needs a pull request. On push/merge the
+    # scans still run (jobs above) and log Code scanning against the branch.
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      needs.prerequisite.result == 'success' &&
+      (needs.Mend-Scan.result == 'success' || needs.Mend-Scan.result == 'skipped') &&
+      (needs.Fortify-Scan.result == 'success' || needs.Fortify-Scan.result == 'skipped')
+    runs-on: mof_runner
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TARGET_ENV: ${{ needs.prerequisite.outputs.target_env }}
+
+    steps:
+      - name: "2.0.1 Clean stale git refs from previous runs"
+        timeout-minutes: 5
+        run: |
+          Write-Host "Cleaning stale git refs (self-hosted runner)..."
+          if (Test-Path ".git") {
+            # LOCAL-ONLY cleanup - no git network commands (they can hang on the
+            # runner waiting for credentials before checkout sets up auth).
+            # Stale + case-colliding remote refs (origin/Dev vs origin/dev on Windows'
+            # case-insensitive FS) cause 'cannot lock ref' failures; clear refs + locks.
+            Remove-Item ".git/refs/remotes/*" -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item ".git/packed-refs" -Force -ErrorAction SilentlyContinue
+            Get-ChildItem ".git" -Filter "*.lock" -File -Force -ErrorAction SilentlyContinue |
+              ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+            foreach ($d in @(".git/refs", ".git/logs")) {
+              if (Test-Path $d) {
+                Get-ChildItem $d -Recurse -Filter "*.lock" -Force -ErrorAction SilentlyContinue |
+                  ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+              }
+            }
+            Write-Host "  Cleared remote refs + packed-refs + ref locks (local only)."
+          } else {
+            Write-Host "  No .git yet (fresh workspace) - nothing to clean."
+          }
+          $global:LASTEXITCODE = 0
+        shell: pwsh
+        continue-on-error: true
+
+      - name: "2.1 Checkout PR"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+
+      # ── 2.2 Categorize File Changes ─────────────────────────────────────
+      - name: "2.2 Categorize file changes"
+        id: categorize
+        run: |
+          $baseBranch = "${{ github.base_ref }}"
+
+          # ── Ensure base branch ref exists for diff ──────────────────────
+          git fetch origin $baseBranch --quiet 2>&1 | Out-Null
+
+          $diffOutput = git diff --name-status "origin/$baseBranch" HEAD -- "DataEngineering/AzureDatabrick/"
+
+          $added = @()
+          $modified = @()
+          $deleted = @()
+
+          foreach ($line in $diffOutput) {
+            if ($line -match '^(A|M|D|R\d*)\t(.+)$') {
+              $status = $matches[1]
+              $file = $matches[2]
+              switch -Wildcard ($status) {
+                'A'  { $added += $file }
+                'M'  { $modified += $file }
+                'D'  { $deleted += $file }
+                'R*' { $modified += $file }
+              }
+            }
+          }
+
+          $addedPy = $added | Where-Object { $_ -match '\.py$' }
+          $modifiedPy = $modified | Where-Object { $_ -match '\.py$' }
+          $deletedPy = $deleted | Where-Object { $_ -match '\.py$' }
+
+          Write-Host "═══════════════════════════════════════════════════"
+          Write-Host "  FILE CHANGE CATEGORIES"
+          Write-Host "═══════════════════════════════════════════════════"
+
+          if ($addedPy.Count -gt 0) {
+            Write-Host "`n  ADDED ($($addedPy.Count)):"
+            $addedPy | ForEach-Object { Write-Host "    + $_" }
+          }
+          if ($modifiedPy.Count -gt 0) {
+            Write-Host "`n  MODIFIED ($($modifiedPy.Count)):"
+            $modifiedPy | ForEach-Object { Write-Host "    ~ $_" }
+          }
+          if ($deletedPy.Count -gt 0) {
+            Write-Host "`n  DELETED ($($deletedPy.Count)):"
+            $deletedPy | ForEach-Object { Write-Host "    - $_" }
+          }
+
+          # Save for later steps
+          $allPy = @() + $addedPy + $modifiedPy
+          $allPy | Out-File -FilePath "changed_py_files.txt" -Encoding utf8
+
+          if ($deletedPy.Count -gt 0) {
+            $deletedPy | Out-File -FilePath "deleted_py_files.txt" -Encoding utf8
+          }
+
+          # Persist categories for PR comment
+          Add-Content -Path $env:GITHUB_ENV -Value "ADDED_PY=$($addedPy.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "MODIFIED_PY=$($modifiedPy.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "DELETED_PY=$($deletedPy.Count)"
+
+      # ── 2.3 Python Syntax Validation ────────────────────────────────────
+      - name: "2.3 Python syntax validation"
+        run: |
+          $files = @()
+          if (Test-Path "changed_py_files.txt") {
+            $files = Get-Content "changed_py_files.txt" | Where-Object { $_.Trim() }
+          }
+
+          if ($files.Count -eq 0) {
+            Write-Host "No Python files to validate."
+            Add-Content -Path $env:GITHUB_ENV -Value "SYNTAX_PASSED=0"
+            Add-Content -Path $env:GITHUB_ENV -Value "SYNTAX_WARNINGS=0"
+            exit 0
+          }
+
+          $warnings = @()
+          $passed = 0
+
+          foreach ($file in $files) {
+            if (-not (Test-Path $file)) {
+              Write-Host "  SKIP $file (not on disk)"
+              continue
+            }
+
+            $content = Get-Content $file -Raw -ErrorAction SilentlyContinue
+            if (-not $content) { continue }
+
+            # Strip Databricks-specific lines for syntax check
+            $cleanContent = ($content -split "`n" | Where-Object {
+              $_ -notmatch '^\s*#\s*MAGIC\s' -and
+              $_ -notmatch '^\s*#\s*COMMAND\s+---' -and
+              $_ -notmatch '^\s*dbutils\.' -and
+              $_ -notmatch '^\s*spark\.' -and
+              $_ -notmatch '^\s*display\('
+            }) -join "`n"
+
+            $openParens = ([regex]::Matches($cleanContent, '\(')).Count
+            $closeParens = ([regex]::Matches($cleanContent, '\)')).Count
+            $openBrackets = ([regex]::Matches($cleanContent, '\[')).Count
+            $closeBrackets = ([regex]::Matches($cleanContent, '\]')).Count
+            $openBraces = ([regex]::Matches($cleanContent, '\{')).Count
+            $closeBraces = ([regex]::Matches($cleanContent, '\}')).Count
+
+            $issues = @()
+            if ([math]::Abs($openParens - $closeParens) -gt 2) {
+              $issues += "Mismatched parentheses (open=$openParens, close=$closeParens)"
+            }
+            if ([math]::Abs($openBrackets - $closeBrackets) -gt 2) {
+              $issues += "Mismatched brackets (open=$openBrackets, close=$closeBrackets)"
+            }
+            if ([math]::Abs($openBraces - $closeBraces) -gt 2) {
+              $issues += "Mismatched braces (open=$openBraces, close=$closeBraces)"
+            }
+
+            # Check for common issues
+            if ($content -match 'import\s+os\s*;?\s*os\.system\(') {
+              $issues += "Potential security issue: os.system() call detected"
+            }
+            if ($content -match '(?m)^\s*print\s*\(' -and $file -notmatch 'test') {
+              # Just info, not a warning
+            }
+
+            if ($issues.Count -gt 0) {
+              $warnings += "$file : $($issues -join ', ')"
+              Write-Host "  WARN $file"
+              $issues | ForEach-Object { Write-Host "       $_" }
+            } else {
+              $passed++
+              Write-Host "  OK   $file"
+            }
+          }
+
+          Write-Host "`n$passed passed, $($warnings.Count) warnings"
+
+          $warnings -join "`n" | Out-File -FilePath "warnings.txt" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "SYNTAX_PASSED=$passed"
+          Add-Content -Path $env:GITHUB_ENV -Value "SYNTAX_WARNINGS=$($warnings.Count)"
+
+      # ── 2.4 Build Deployment Plan ───────────────────────────────────────
+      - name: "2.4 Build deployment plan"
+        id: plan
+        run: |
+          $baseBranch = "${{ github.base_ref }}"
+
+          # ── Check JSON manifest ─────────────────────────────────────────
+          $manifestFile = "DataEngineering/AzureDatabrick/cicd/deploy-manifest.json"
+          $manifestActive = $false
+          $manifestNotebooks = @()
+
+          $changedFiles = git diff --name-only "origin/$baseBranch" HEAD -- "DataEngineering/AzureDatabrick/"
+          $pyFiles = $changedFiles | Where-Object { $_ -match '\.py$' }
+
+          $manifestChanged = $changedFiles | Where-Object { $_ -eq $manifestFile }
+          if ($manifestChanged -and (Test-Path $manifestFile)) {
+            try {
+              $manifest = Get-Content $manifestFile -Raw | ConvertFrom-Json
+              if ($manifest.enabled -eq $true) {
+                $manifestActive = $true
+                # Mirror the CD envs / skip_envs scoping so the PR preview lists only what runs on merge.
+                $previewEnv = "$env:TARGET_ENV".ToLower()
+                foreach ($nb in $manifest.notebooks) {
+                  $onlyEnvs = @()
+                  if ($nb.PSObject.Properties['envs'] -and $nb.envs) {
+                    $onlyEnvs = @($nb.envs | ForEach-Object { ([string]$_).Trim().ToLower() } | Where-Object { $_ })
+                  }
+                  $skipEnvs = @()
+                  if ($nb.PSObject.Properties['skip_envs'] -and $nb.skip_envs) {
+                    $skipEnvs = @($nb.skip_envs | ForEach-Object { ([string]$_).Trim().ToLower() } | Where-Object { $_ })
+                  }
+                  if ($previewEnv -and (($onlyEnvs.Count -gt 0 -and $onlyEnvs -notcontains $previewEnv) -or ($skipEnvs -contains $previewEnv))) {
+                    continue
+                  }
+                  $manifestNotebooks += $nb.path
+                }
+              }
+            } catch {
+              Write-Host "WARNING: deploy-manifest.json parse error: $($_.Exception.Message)"
+            }
+          }
+
+          Add-Content -Path $env:GITHUB_ENV -Value "MANIFEST_ACTIVE=$($manifestActive.ToString().ToLower())"
+
+          # ── Build granular deployment plan ──────────────────────────────
+          $base = "DataEngineering/AzureDatabrick/"
+          $plan = @()
+          $syncOnly = @()
+          $deletionWarnings = @()
+
+          # Separate deployable (added+modified) from deleted
+          $diffOutput = git diff --name-status "origin/$baseBranch" HEAD -- "DataEngineering/AzureDatabrick/"
+          $deployable = @()
+          $deletedFiles = @()
+
+          foreach ($line in $diffOutput) {
+            if ($line -match '^(A|M|D|R\d*)\t(.+)$') {
+              $status = $matches[1]
+              $file = $matches[2]
+              if ($file -match '\.(py|sql)$') {
+                switch -Wildcard ($status) {
+                  'D'  { $deletedFiles += $file }
+                  default { $deployable += $file }
+                }
+              }
+            }
+          }
+
+          # ── Functions (granular per file) ───────────────────────────────
+          $fnPattern = $base + "functions/fn_*.py"
+          $fnFiles = $deployable | Where-Object { $_ -like $fnPattern }
+          foreach ($f in $fnFiles) {
+            $fnName = [System.IO.Path]::GetFileNameWithoutExtension($f)
+            $plan += "Deploy function: ``$fnName`` (via mof_generic_function_deployer)"
+          }
+          $fnDeployer = $deployable | Where-Object { $_ -like ($base + "functions/mof_generic_function_deployer*") }
+          if ($fnDeployer -and -not $fnFiles) {
+            $plan += "Deploy ALL functions (deployer framework changed)"
+          }
+
+          # ── Seed data (granular per file) ───────────────────────────────
+          $seedFiles = $deployable | Where-Object { $_ -like ($base + "seed-data/seed_tbl_*.py") }
+          foreach ($f in $seedFiles) {
+            $seedName = [System.IO.Path]::GetFileNameWithoutExtension($f)
+            $plan += "Seed data: ``$seedName`` (UPSERT mode)"
+          }
+          $seedDeployer = $deployable | Where-Object { $_ -like ($base + "seed-data/mof_seed_data_deployer*") }
+          if ($seedDeployer -and -not $seedFiles) {
+            $syncOnly += "Seed deployer framework changed (sync only)"
+          }
+
+          # ── Audit tables (granular per file) ────────────────────────────
+          $auditFiles = $deployable | Where-Object { $_ -like ($base + "audit/[0-9]*.py") }
+          foreach ($f in $auditFiles) {
+            $auditName = [System.IO.Path]::GetFileNameWithoutExtension($f)
+            $plan += "Audit table: ``$auditName``"
+          }
+          $auditAll = $deployable | Where-Object { $_ -like ($base + "audit/mof_audit_deploy_all*") }
+          if ($auditAll -and -not $auditFiles) {
+            $plan += "Deploy ALL audit tables (orchestrator changed)"
+          }
+          $auditEvolution = $deployable | Where-Object { $_ -like ($base + "audit/00.mof_audit_schema_evolution*") }
+          if ($auditEvolution) {
+            $syncOnly += "Audit schema evolution framework (sync only)"
+          }
+
+          # ── Schema ──────────────────────────────────────────────────────
+          $schemaFiles = $deployable | Where-Object { $_ -like ($base + "schema/*") }
+          if ($schemaFiles) { $plan += "Schema setup (vector search tables/indexes)" }
+
+          # ── Models ──────────────────────────────────────────────────────
+          $modelFiles = $deployable | Where-Object { $_ -like ($base + "models/*") }
+          if ($modelFiles) { $plan += "Model deployment (MLflow + serving endpoints)" }
+
+          # ── Pipelines ───────────────────────────────────────────────────
+          $pipelineFiles = $deployable | Where-Object { $_ -like ($base + "pipelines/*") }
+          if ($pipelineFiles) { $plan += "Pipeline run (KICS + Sentinel INCREMENTAL)" }
+
+          # ── Monitoring ──────────────────────────────────────────────────
+          $monitorFiles = $deployable | Where-Object { $_ -like ($base + "monitoring/*") }
+          if ($monitorFiles) { $plan += "AI Gateway + Metrics capture" }
+
+          # ── Consumption / Materialized Views ────────────────────────────
+          $mvSqlFiles = $deployable | Where-Object { $_ -like ($base + "Consumption/mv_definitions/*.sql") }
+          if ($mvSqlFiles) {
+            $mvNames = @()
+            foreach ($f in $mvSqlFiles) {
+              $mvNames += [System.IO.Path]::GetFileNameWithoutExtension($f)
+            }
+            $mvList = (($mvNames | Select-Object -Unique) -join ", ")
+            $plan += "Materialized views: ``$mvList`` (via Consumption/01.mof_mv_deployment, dry_run=NO)"
+          }
+          $mvDeployer = $deployable | Where-Object { $_ -like ($base + "Consumption/01.mof_mv_deployment*") }
+          if ($mvDeployer -and -not $mvSqlFiles) {
+            $plan += "Deploy ALL materialized views (MV deployer framework changed)"
+          }
+          $mvRefresh = $deployable | Where-Object { $_ -like ($base + "Consumption/02.mof_mv_daily_refresh*") }
+          if ($mvRefresh) {
+            $syncOnly += "MV daily refresh notebook changed (deploy only; scheduled job runs it)"
+          }
+
+          # ── Config (sync only) ──────────────────────────────────────────
+          $configFiles = $deployable | Where-Object { $_ -like ($base + "config/*") }
+          if ($configFiles) { $syncOnly += "Config updated (deploy to workspace only)" }
+
+          # ── Orchestration (sync only) ───────────────────────────────────
+          $orchFiles = $deployable | Where-Object { $_ -like ($base + "orchestration/*") }
+          if ($orchFiles) { $syncOnly += "Orchestration updated (deploy to workspace only)" }
+
+          # ── Deleted files ───────────────────────────────────────────────
+          foreach ($df in $deletedFiles) {
+            $shortName = $df.Replace($base, "")
+            $deletionWarnings += "DELETED: ``$shortName`` (removed from workspace on sync)"
+          }
+
+          # ── Assemble plan ───────────────────────────────────────────────
+          if ($plan.Count -eq 0 -and $syncOnly.Count -eq 0 -and $deletionWarnings.Count -eq 0) {
+            $plan += "No deployable components detected (files deployed to the env CICD folder only)"
+          }
+
+          $allPlan = @() + $plan + $syncOnly + $deletionWarnings
+          $allPlan -join "`n" | Out-File -FilePath "plan.txt" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "PLAN_COUNT=$($plan.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "SYNC_COUNT=$($syncOnly.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "DELETE_COUNT=$($deletionWarnings.Count)"
+
+          if ($manifestNotebooks.Count -gt 0) {
+            $manifestNotebooks -join "`n" | Out-File -FilePath "manifest_notebooks.txt" -Encoding utf8
+          }
+
+          Write-Host "Plan items: $($plan.Count) deploy, $($syncOnly.Count) sync, $($deletionWarnings.Count) delete"
+
+      # ── 2.5 Post Deployment Plan to PR ──────────────────────────────────
+      - name: "2.5 Post deployment plan to PR"
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const targetEnv = process.env.TARGET_ENV;
+            const manifestActive = process.env.MANIFEST_ACTIVE === 'true';
+            const addedPy = process.env.ADDED_PY || '0';
+            const modifiedPy = process.env.MODIFIED_PY || '0';
+            const deletedPy = process.env.DELETED_PY || '0';
+            const syntaxPassed = process.env.SYNTAX_PASSED || '0';
+            const syntaxWarnings = process.env.SYNTAX_WARNINGS || '0';
+            const planCount = process.env.PLAN_COUNT || '0';
+            const syncCount = process.env.SYNC_COUNT || '0';
+            const deleteCount = process.env.DELETE_COUNT || '0';
+
+            const planItems = fs.readFileSync('plan.txt', 'utf8').trim().split('\n');
+            const warnings = fs.existsSync('warnings.txt')
+              ? fs.readFileSync('warnings.txt', 'utf8').trim().split('\n').filter(w => w)
+              : [];
+
+            let body = `## DataEngineering Deployment Plan\n\n`;
+            body += `**Target Environment:** \`${targetEnv}\`\n`;
+            body += `**Target Branch:** \`${{ github.base_ref }}\`\n\n`;
+
+            // File change summary
+            body += `### File Changes\n\n`;
+            body += `| Category | Count |\n|----------|-------|\n`;
+            body += `| Added | ${addedPy} |\n`;
+            body += `| Modified | ${modifiedPy} |\n`;
+            body += `| Deleted | ${deletedPy} |\n\n`;
+
+            // Manifest status
+            if (manifestActive) {
+              const manifestNbs = fs.existsSync('manifest_notebooks.txt')
+                ? fs.readFileSync('manifest_notebooks.txt', 'utf8').trim().split('\n')
+                : [];
+              body += `> :warning: **Deploy Manifest is ACTIVE** — the following notebooks will run on merge:\n\n`;
+              manifestNbs.forEach(nb => { body += `> - \`${nb}\`\n`; });
+              body += `\n`;
+            } else {
+              body += `> Deploy manifest is not active. Default: **files deployed to /CICD_Databricks_MOF/ (STG: /CICD_Databricks_MOF_STG/)** on merge.\n`;
+              body += `> To run notebooks, edit \`deploy-manifest.json\` or use \`workflow_dispatch\`.\n\n`;
+            }
+
+            // Deployment plan
+            body += `### What will deploy on merge\n\n`;
+            planItems.forEach(item => {
+              if (item.startsWith('DELETED:')) {
+                body += `- :wastebasket: ${item}\n`;
+              } else if (item.includes('sync only')) {
+                body += `- :arrows_counterclockwise: ${item}\n`;
+              } else {
+                body += `- :rocket: ${item}\n`;
+              }
+            });
+
+            // Syntax validation
+            body += `\n### Syntax Validation\n\n`;
+            body += `| Result | Count |\n|--------|-------|\n`;
+            body += `| Passed | ${syntaxPassed} |\n`;
+            body += `| Warnings | ${syntaxWarnings} |\n`;
+
+            if (warnings.length > 0) {
+              body += `\n**Warnings:**\n`;
+              warnings.forEach(w => { body += `- :warning: ${w}\n`; });
+            }
+
+            body += `\n---\n`;
+            body += `*On merge, [DataEngineering-CD](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/workflows/DataEngineering-CD.yml) will deploy files to \`/CICD_Databricks_MOF\` (STG: \`/CICD_Databricks_MOF_STG\`) on the \`${{ needs.prerequisite.outputs.target_env }}\` runner.*\n`;
+            body += `*To control which notebooks run, edit \`DataEngineering/AzureDatabrick/cicd/deploy-manifest.json\`.*`;
+
+            // Upsert PR comment
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const marker = '## DataEngineering Deployment Plan';
+            const existing = comments.find(c => c.body.startsWith(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body: body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: body,
+              });
+            }
+
+      # ── 2.6 Validation Summary ─────────────────────────────────────────
+      - name: "2.6 Validation summary"
+        if: always()
+        run: |
+          @"
+
+          ## 5. Validate & Plan
+
+          | Check | Result |
+          |-------|--------|
+          | **Syntax Passed** | $env:SYNTAX_PASSED |
+          | **Syntax Warnings** | $env:SYNTAX_WARNINGS |
+          | **Deploy Items** | $env:PLAN_COUNT |
+          | **Sync-Only Items** | $env:SYNC_COUNT |
+          | **Deleted Files** | $env:DELETE_COUNT |
+          | **Manifest Active** | $env:MANIFEST_ACTIVE |
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+  # ═════════════════════════════════════════════════════════════════════════════════
+  #  JOB 6: SECURITY SUMMARY
+  # ═════════════════════════════════════════════════════════════════════════════════
+  security-summary:
+    name: "6. Security Summary"
+    needs: [prerequisite, Mend-Scan, Create-Fortify-Package, Fortify-Scan]
+    if: always()
+    runs-on: mof_runner
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: "6.1 Security scan summary"
+        run: |
+          $mend = "${{ needs.Mend-Scan.result }}"
+          $pkg = "${{ needs.Create-Fortify-Package.result }}"
+          $fortify = "${{ needs.Fortify-Scan.result }}"
+          @"
+
+          ## 6. Security Summary
+
+          | Scan | Result |
+          |------|--------|
+          | **Mend SCA** | $mend |
+          | **Fortify Package** | $pkg |
+          | **Fortify SAST** | $fortify |
+
+          > Scans are opt-in per environment via ``RUN_MEND_DATAENGINEERING_<ENV>`` and ``RUN_FOD_DATAENGINEERING_<ENV>``.
+          > A ``skipped`` result means the scan is not enabled for this environment.
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append

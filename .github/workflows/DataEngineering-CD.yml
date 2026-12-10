@@ -1,0 +1,2074 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+#  DataEngineering — Continuous Deployment (Databricks)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+#  PIPELINE STRUCTURE:
+#    Job 1 — Prerequisite:  Resolve environment, validate config, select runner
+#    Job 2 — Deploy ADB:    Push files to workspace + execute notebooks
+#
+#  ARCHITECTURE:
+#    Uses Databricks Workspace API to deploy files directly into a dedicated
+#    folder: /CICD_Databricks_MOF/  (NOT dependent on Repos or individual users)
+#
+#    Access Control:
+#      - Only SPN (Service Principal) and Admin group have access
+#      - No individual user dependency
+#      - Git Action pushes changes → CICD_Databricks_MOF folder → triggers notebooks
+#
+#  BRANCHES & RUNNERS:
+#    mof-adb-dev  → DEV  (Runner: USAZRKNAP13041-MOF / mof_runner)
+#    mof-adb-qa   → QA   (Runner: USAZRKNAP13041-MOF / mof_runner)
+#    mof-adb-uat  → UAT  (Runner: USAZRKPAP13170 / mof_uat_runner)
+#    mof-adb-stg  → STG  (shares STG2 workspace adb-7405616186485632.12 / subscription / UAMI
+#                         / USAZRKPAP13430 / mof_stg_runner; deploys to /CICD_Databricks_MOF_STG)
+#    mof-adb-stg2 → STG2 (own workspace adb-7405616186485632.12 / USAZRKPAP13430 / mof_stg_runner)
+#    mof-adb-prod → PROD (Runner: USAZRKPAP13430 / mof_stg_runner)
+#
+#  DEPLOY FOLDER (per environment, resolved in step 1.1):
+#    Every env deploys to /CICD_Databricks_MOF, EXCEPT an env that shares another
+#    env's workspace: STG → /CICD_Databricks_MOF_STG (so STG and STG2 merges never
+#    overwrite each other's notebooks, and each env's jobs run its own code).
+#
+#  EXECUTION MODES:
+#    1. DIRECT    — workflow_dispatch with notebook_path (run one notebook)
+#    2. FULL SETUP — workflow_dispatch run_mode=full_setup (orchestration entry)
+#    3. MANIFEST  — deploy-manifest.json in PR (explicit notebook list)
+#    4. AUTO-DETECT — workflow_dispatch run_mode=auto_detect (git diff based)
+#    5. DEPLOY-ONLY — default on push/merge (push files, no notebook runs)
+#
+#  DEPLOYMENT FLOW:
+#    1. Git push/merge to branch triggers workflow
+#    2. Changed files detected via git diff
+#    3. Files deployed to the env deploy folder (/CICD_Databricks_MOF or
+#       /CICD_Databricks_MOF_STG) via Workspace Import API
+#    4. Deleted files removed via Workspace Delete API
+#    5. Notebooks triggered based on config (manifest/auto-detect/direct)
+#
+#  FULL SYNC (manual):
+#    workflow_dispatch input full_sync=true → deploy ALL repo files, then step
+#    2.7b reconciles the workspace to an EXACT mirror by deleting any NOTEBOOK
+#    under the env deploy folder that no longer exists in the repo. Use this to
+#    clean up files moved/renamed outside the git-diff range.
+#
+#  CONFIGURATION:
+#    Workspace URLs  → GitHub Actions Variables (DEV_MOF_ADB_URL, etc.)
+#    Subscriptions   → GitHub Actions Secrets (AZURE_SUBSCRIPTION_ID_*)
+#    Credentials     → UAMI (no PATs, no passwords)
+#    Target Folder   → /CICD_Databricks_MOF (STG: /CICD_Databricks_MOF_STG) (SPN + Admin only)
+#
+#  SECURITY SCANS (Mend + Fortify):
+#    Performed in the CI workflow (DataEngineering-CI.yml) on the pull request,
+#    BEFORE merge — NOT in this CD workflow.
+#
+# ═══════════════════════════════════════════════════════════════════════════════
+
+name: DataEngineering-CD
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [mof-adb-dev, mof-adb-qa, mof-adb-uat, mof-adb-stg, mof-adb-stg2, mof-adb-prod]
+    paths:
+      - 'DataEngineering/AzureDatabrick/**'
+      - '.github/workflows/DataEngineering-CD.yml'
+      - '!DataEngineering/AzureDatabrick/README.md'
+      - '!DataEngineering/AzureDatabrick/.gitignore'
+      - '!DataEngineering/AzureDatabrick/documentation/**'
+
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options: ['dev', 'qa', 'uat', 'stg', 'stg2', 'prod']
+      run_mode:
+        description: 'Deployment mode'
+        required: true
+        type: choice
+        default: 'manifest'
+        options:
+          - manifest
+          - auto_detect
+          - full_setup
+      notebook_path:
+        description: 'Direct notebook path (e.g., functions/mof_generic_function_deployer)'
+        required: false
+        type: string
+      notebook_params:
+        description: 'JSON params (e.g., {"function_name":"fn_kicssearchresult"})'
+        required: false
+        type: string
+      full_sync:
+        description: 'Full sync: deploy ALL files and delete workspace notebooks not in repo (exact mirror)'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: dataengineering-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DATABRICKS_RESOURCE_ID: ${{ vars.DATABRICKS_RESOURCE_ID }}
+  POLL_INTERVAL: 30
+  POLL_TIMEOUT: 7200
+  ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: true
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  JOB 1: PREREQUISITE
+# ═══════════════════════════════════════════════════════════════════════════════
+jobs:
+  prerequisite:
+    name: "1. Prerequisite"
+    runs-on: mof_uat_runner
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      env_code: ${{ steps.resolve.outputs.env_code }}
+      target_branch: ${{ steps.resolve.outputs.target_branch }}
+      runner_label: ${{ steps.resolve.outputs.runner_label }}
+      deploy_folder: ${{ steps.resolve.outputs.deploy_folder }}
+      runtime_sha256: ${{ steps.runtime.outputs.sha256 }}
+
+    steps:
+      - name: "1.1 Resolve environment and runner"
+        id: resolve
+        run: |
+          $branch = "${{ github.ref_name }}"
+          $inputEnv = "${{ github.event.inputs.environment }}"
+
+          # ── Determine environment code ──────────────────────────────────
+          if ($inputEnv) {
+            $envCode = $inputEnv
+            $targetBranch = "mof-adb-$inputEnv"
+          } else {
+            $branchMap = @{
+              "mof-adb-dev"  = "dev"
+              "mof-adb-qa"   = "qa"
+              "mof-adb-uat"  = "uat"
+              "mof-adb-stg"  = "stg"
+              "mof-adb-stg2" = "stg2"
+              "mof-adb-prod" = "prod"
+            }
+            $envCode = $branchMap[$branch]
+            if (-not $envCode) {
+              Write-Error "Unknown branch '$branch'. Expected: mof-adb-dev|qa|uat|stg|stg2|prod"
+              exit 1
+            }
+            $targetBranch = $branch
+          }
+
+          # ── Determine runner per environment ────────────────────────────
+          # DEV/QA:        USAZRKNAP13041-MOF (label: mof_runner)
+          # UAT:           USAZRKPAP13170     (label: mof_uat_runner)
+          # STG/STG2/PROD: USAZRKPAP13430     (label: mof_stg_runner)
+          $runnerMap = @{
+            "dev"  = "mof_runner"
+            "qa"   = "mof_runner"
+            "uat"  = "mof_uat_runner"
+            "stg"  = "mof_stg_runner"
+            "stg2" = "mof_stg_runner"
+            "prod" = "mof_stg_runner"
+          }
+          $runner = $runnerMap[$envCode]
+          if (-not $runner) { $runner = "mof_runner" }
+
+          # ── Determine workspace deploy folder per environment ───────────
+          # STG shares the STG2 workspace, so it gets its own folder; STG2 keeps
+          # the default. Job-setup notebooks resolve notebook paths from their own
+          # folder, so each env's jobs run that env's code.
+          $deployFolderMap = @{
+            "stg" = "/CICD_Databricks_MOF_STG"
+          }
+          $deployFolder = $deployFolderMap[$envCode]
+          if (-not $deployFolder) { $deployFolder = "/CICD_Databricks_MOF" }
+
+          # ── Validate environment is allowed ─────────────────────────────
+          $validEnvs = @("dev", "qa", "uat", "stg", "stg2", "prod")
+          if ($envCode -notin $validEnvs) {
+            Write-Error "Invalid environment '$envCode'. Must be one of: $($validEnvs -join ', ')"
+            exit 1
+          }
+
+          Write-Host ""
+          Write-Host "╔═══════════════════════════════════════════════════════════════════╗"
+          Write-Host "║           STEP 1.1 — ENVIRONMENT RESOLUTION                      ║"
+          Write-Host "╠═══════════════════════════════════════════════════════════════════╣"
+          Write-Host "║  Branch       : $branch"
+          Write-Host "║  Environment  : $envCode"
+          Write-Host "║  Target       : $targetBranch"
+          Write-Host "║  Runner       : $runner"
+          Write-Host "║  Deploy folder: $deployFolder"
+          Write-Host "║  Trigger      : ${{ github.event_name }}"
+          Write-Host "║  Actor        : ${{ github.actor }}"
+          Write-Host "║  Timestamp    : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')"
+          Write-Host "╚═══════════════════════════════════════════════════════════════════╝"
+          Write-Host ""
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "env_code=$envCode"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "target_branch=$targetBranch"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "runner_label=$runner"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "deploy_folder=$deployFolder"
+
+      # Use the working runner's runtime; STG2/PROD cannot download release assets.
+      - name: "1.1a Package PowerShell runtime for STG2/PROD"
+        id: runtime
+        if: steps.resolve.outputs.runner_label == 'mof_stg_runner'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $IsWindows -or [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString() -ne 'X64' -or $PSVersionTable.PSVersion.Major -ne 7) {
+            throw "The prerequisite runner must provide Windows x64 PowerShell 7."
+          }
+
+          $zip = Join-Path $env:RUNNER_TEMP 'pwsh-runtime.zip'
+          if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($PSHOME, $zip)
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "sha256=$hash"
+          Write-Host "Packaged Windows x64 PowerShell $($PSVersionTable.PSVersion) (SHA256: $hash)."
+
+      - name: "1.1b Upload PowerShell runtime"
+        if: steps.resolve.outputs.runner_label == 'mof_stg_runner'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pwsh-runtime-${{ github.run_id }}
+          path: ${{ runner.temp }}\pwsh-runtime.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+      - name: "1.2 Prerequisite summary"
+        run: |
+          @"
+          ## 1. Prerequisite &mdash; [PASS]
+
+          | Setting | Value |
+          |:--------|:------|
+          | **Environment** | ``${{ steps.resolve.outputs.env_code }}`` |
+          | **Branch** | ``${{ steps.resolve.outputs.target_branch }}`` |
+          | **Runner** | ``${{ steps.resolve.outputs.runner_label }}`` |
+          | **Deploy Folder** | ``${{ steps.resolve.outputs.deploy_folder }}`` |
+          | **Trigger** | ``${{ github.event_name }}`` |
+          | **Actor** | ``${{ github.actor }}`` |
+          | **Commit** | ``${{ github.sha }}`` |
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+  # ═══════════════════════════════════════════════════════════════════════════════════
+  #  JOB 2: DEPLOY ADB
+  # ═══════════════════════════════════════════════════════════════════════════════════
+  deploy-adb:
+    name: "2. Deploy ADB"
+    needs: prerequisite
+    runs-on: ${{ needs.prerequisite.outputs.runner_label }}
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      ENV_CODE: ${{ needs.prerequisite.outputs.env_code }}
+      TARGET_BRANCH: ${{ needs.prerequisite.outputs.target_branch }}
+      DEPLOY_FOLDER: ${{ needs.prerequisite.outputs.deploy_folder }}
+
+    steps:
+      - name: "2.0 Download PowerShell runtime"
+        if: needs.prerequisite.outputs.runner_label == 'mof_stg_runner'
+        uses: actions/download-artifact@v4
+        with:
+          name: pwsh-runtime-${{ github.run_id }}
+          path: ${{ runner.temp }}\pwsh-runtime-artifact
+
+      # Bootstrap with Windows PowerShell; no release download or admin install.
+      - name: "2.0.0 Ensure PowerShell 7 (pwsh) is available"
+        if: needs.prerequisite.outputs.runner_label == 'mof_stg_runner'
+        shell: powershell
+        env:
+          RUNTIME_SHA256: ${{ needs.prerequisite.outputs.runtime_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+            throw "The transferred runtime requires a Windows x64 runner."
+          }
+          if ($env:RUNTIME_SHA256 -notmatch '^[A-Fa-f0-9]{64}$') {
+            throw "Missing or invalid PowerShell runtime checksum from the prerequisite job."
+          }
+
+          $zip = Join-Path $env:RUNNER_TEMP 'pwsh-runtime-artifact\pwsh-runtime.zip'
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          if ($hash -ne $env:RUNTIME_SHA256) {
+            throw "PowerShell runtime SHA256 mismatch (got $hash)."
+          }
+
+          $dest = Join-Path $env:RUNNER_TEMP ([System.IO.Path]::GetRandomFileName())
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $dest)
+          $pwshExe = Join-Path $dest 'pwsh.exe'
+          if (-not (Test-Path -LiteralPath $pwshExe -PathType Leaf)) {
+            throw "The transferred runtime does not contain pwsh.exe."
+          }
+          & $pwshExe -NoLogo -NoProfile -NonInteractive -Command 'if ($PSVersionTable.PSVersion.Major -ne 7) { exit 1 }; $PSVersionTable.PSVersion.ToString()'
+          if ($LASTEXITCODE -ne 0) {
+            throw "The transferred PowerShell runtime could not start on runner '$env:RUNNER_NAME'."
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $dest -Encoding utf8
+          Write-Host "Using transferred PowerShell runtime: $pwshExe"
+
+      # ── 2.0.1 Clean stale git refs (self-hosted runner cleanup) ────────
+      - name: "2.0.1 Clean stale git refs from previous runs"
+        timeout-minutes: 5
+        run: |
+          Write-Host "Cleaning stale git refs (self-hosted runner)..."
+          if (Test-Path ".git") {
+            # LOCAL-ONLY cleanup - no git network commands (they can hang on the
+            # runner waiting for credentials before checkout sets up auth).
+            # Stale + case-colliding remote refs (origin/Dev vs origin/dev on Windows'
+            # case-insensitive FS) cause 'cannot lock ref' failures; clear refs + locks.
+            Remove-Item ".git/refs/remotes/*" -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item ".git/packed-refs" -Force -ErrorAction SilentlyContinue
+            Get-ChildItem ".git" -Filter "*.lock" -File -Force -ErrorAction SilentlyContinue |
+              ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+            foreach ($d in @(".git/refs", ".git/logs")) {
+              if (Test-Path $d) {
+                Get-ChildItem $d -Recurse -Filter "*.lock" -Force -ErrorAction SilentlyContinue |
+                  ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+              }
+            }
+            Write-Host "  Cleared remote refs + packed-refs + ref locks (local only)."
+          } else {
+            Write-Host "  No .git yet (fresh workspace) - nothing to clean."
+          }
+          $global:LASTEXITCODE = 0
+        shell: pwsh
+        continue-on-error: true
+
+      # ── 2.1 Checkout ────────────────────────────────────────────────────
+      - name: "2.1 Checkout repository"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          clean: true
+
+      # ── 2.2 Resolve workspace & subscription from Variables/Secrets ─────
+      - name: "2.2 Resolve workspace and subscription"
+        id: config
+        run: |
+          $envCode = $env:ENV_CODE
+
+          # ── Workspace URLs from GitHub Actions Variables ─────────────────
+          # No hardcoded URLs — all from Actions Variables or Secrets
+          $workspaceMap = @{
+            "dev"  = "${{ vars.DEV_MOF_ADB_URL }}"
+            "qa"   = "https://${{ vars.DATABRICKS__SERVERHOSTNAME_QA }}"
+            "uat"  = "https://${{ vars.DATABRICKS__SERVERHOSTNAME_UAT }}"
+            "stg"  = "https://${{ vars.DATABRICKS__SERVERHOSTNAME_STG2 }}"
+            "stg2" = "https://${{ vars.DATABRICKS__SERVERHOSTNAME_STG2 }}"
+            "prod" = "${{ secrets.DATABRICKS_HOST_PROD }}"
+          }
+
+          $workspace = $workspaceMap[$envCode]
+          if (-not $workspace -or $workspace -eq "https://") {
+            Write-Error "Workspace URL not configured for '$envCode'."
+            Write-Host "Required Variables/Secrets:"
+            Write-Host "  DEV  -> vars.DEV_MOF_ADB_URL"
+            Write-Host "  QA   -> vars.DATABRICKS__SERVERHOSTNAME_QA"
+            Write-Host "  UAT  -> vars.DATABRICKS__SERVERHOSTNAME_UAT"
+            Write-Host "  STG  -> vars.DATABRICKS__SERVERHOSTNAME_STG2 (shares STG2 workspace)"
+            Write-Host "  STG2 -> vars.DATABRICKS__SERVERHOSTNAME_STG2"
+            Write-Host "  PROD -> secrets.DATABRICKS_HOST_PROD"
+            exit 1
+          }
+          $workspace = $workspace.TrimEnd('/')
+
+          # ── Azure Subscriptions from GitHub Variables/Secrets ─────────────
+          # STG shares the STG2 subscription (same workspace); STG2 has its own.
+          $subscriptionMap = @{
+            "dev"  = "${{ vars.AZURE_SUBSCRIPTION_ID_DEV }}"
+            "qa"   = "${{ vars.AZURE_SUBSCRIPTION_ID_QA }}"
+            "uat"  = "${{ secrets.AZURE_SUBSCRIPTION_ID_UAT }}"
+            "stg"  = "${{ secrets.AZURE_SUBSCRIPTION_ID_STG2 }}"
+            "stg2" = "${{ secrets.AZURE_SUBSCRIPTION_ID_STG2 }}"
+            "prod" = "${{ secrets.AZURE_SUBSCRIPTION_ID_PROD }}"
+          }
+
+          $subscription = $subscriptionMap[$envCode]
+          if (-not $subscription) {
+            Write-Error "Azure subscription not configured for '$envCode'. Add variable/secret: AZURE_SUBSCRIPTION_ID_$($envCode.ToUpper())"
+            exit 1
+          }
+
+          # ── UAMI Client IDs per environment ────────────────────────────
+          # Each env has its own Managed Identity registered in that workspace.
+          # STG shares the STG2 workspace, so it reuses the STG2-registered MI.
+          $uamiMap = @{
+            "dev"  = "${{ secrets.AZURE_UAMI_CLIENT_ID }}"
+            "qa"   = "${{ secrets.AZURE_UAMI_CLIENT_ID_QA }}"
+            "uat"  = "${{ secrets.AZURE_UAMI_CLIENT_ID_UAT }}"
+            "stg"  = "${{ secrets.AZURE_UAMI_CLIENT_ID_STG2 }}"
+            "stg2" = "${{ secrets.AZURE_UAMI_CLIENT_ID_STG2 }}"
+            "prod" = "${{ secrets.AZURE_UAMI_CLIENT_ID }}"
+          }
+
+          $uami = $uamiMap[$envCode]
+          if (-not $uami) {
+            Write-Error "UAMI Client ID not configured for '$envCode'. Add secret: AZURE_UAMI_CLIENT_ID_$($envCode.ToUpper())"
+            exit 1
+          }
+
+          Write-Host "Workspace:    $workspace"
+          Write-Host "Subscription: $($subscription.Substring(0, [Math]::Min(8, $subscription.Length)))..."
+          Write-Host "UAMI:         $($uami.Substring(0, [Math]::Min(8, $uami.Length)))..."
+
+          Add-Content -Path $env:GITHUB_ENV -Value "DATABRICKS_HOST=$workspace"
+          Add-Content -Path $env:GITHUB_ENV -Value "AZURE_SUBSCRIPTION=$subscription"
+          Add-Content -Path $env:GITHUB_ENV -Value "AZURE_UAMI=$uami"
+
+      # ── 2.3 Build deployment plan ───────────────────────────────────────
+      - name: "2.3 Build deployment plan"
+        id: plan
+        run: |
+          # Attempt to find git (needed only for auto_detect mode)
+          $gitAvailable = $false
+          if (Get-Command git -ErrorAction SilentlyContinue) {
+            $gitAvailable = $true
+          } else {
+            $gitPaths = @(
+              'C:\Program Files\Git\cmd',
+              'C:\Program Files (x86)\Git\cmd',
+              'C:\ProgramData\chocolatey\bin'
+            )
+            $runnerRoot = $env:GITHUB_WORKSPACE -replace '_work[/\\].*$',''
+            if ($runnerRoot) { $gitPaths += "$runnerRoot\externals\git\cmd" }
+            $gitPaths += @('C:\actions-runner\externals\git\cmd','C:\mof-runner\externals\git\cmd')
+            foreach ($p in $gitPaths) {
+              if (Test-Path "$p\git.exe") { $env:Path += ";$p"; $gitAvailable = $true; break }
+            }
+            if (-not $gitAvailable) {
+              $whereGit = (where.exe git 2>$null) | Select-Object -First 1
+              if ($whereGit) { $env:Path += ";$(Split-Path $whereGit)"; $gitAvailable = $true }
+            }
+            if ($gitAvailable) {
+              Write-Host "  git found at: $((Get-Command git).Source)"
+            } else {
+              Write-Host "  [WARN] git not found — auto_detect mode unavailable. Full deploy will be used."
+            }
+          }
+          $global:LASTEXITCODE = 0  # Reset exit code from where.exe/native commands
+
+          $manifestFile = "DataEngineering/AzureDatabrick/cicd/deploy-manifest.json"
+          $inputRunMode = "${{ github.event.inputs.run_mode }}"
+          $inputNotebook = "${{ github.event.inputs.notebook_path }}"
+          $inputParams = "${{ github.event.inputs.notebook_params }}"
+
+          # ── Priority 1: Direct notebook (workflow_dispatch) ─────────────
+          if ($inputNotebook) {
+            Write-Host "MODE: Direct notebook from workflow_dispatch"
+            Write-Host "  Notebook: $inputNotebook"
+
+            $params = @{ "environment" = $env:ENV_CODE }
+            if ($inputParams) {
+              try {
+                $extraParams = $inputParams | ConvertFrom-Json -AsHashtable
+                foreach ($k in $extraParams.Keys) { $params[$k] = $extraParams[$k] }
+              } catch {
+                Write-Error "Invalid JSON in notebook_params: $($_.Exception.Message)"
+                exit 1
+              }
+            }
+
+            $tasks = @(@{ path = $inputNotebook; params = $params })
+            $json = $tasks | ConvertTo-Json -Depth 5 -Compress
+            Add-Content -Path $env:GITHUB_ENV -Value "DEPLOY_MODE=direct"
+            Add-Content -Path $env:GITHUB_ENV -Value "DEPLOY_TASKS=$json"
+            Add-Content -Path $env:GITHUB_ENV -Value "HAS_TASKS=true"
+            return
+          }
+
+          # ── Priority 2: Full setup (workflow_dispatch) ──────────────────
+          if ($inputRunMode -eq "full_setup") {
+            Write-Host "MODE: Full setup via orchestration entry point"
+
+            $tasks = @(@{
+              path = "orchestration/mof_app_entry_point"
+              params = @{
+                environment = $env:ENV_CODE
+                run_mode = "setup"
+                processing_mode = "CONFIG"
+                pipeline_type = "CONFIG"
+              }
+            })
+
+            $json = $tasks | ConvertTo-Json -Depth 5 -Compress
+            Add-Content -Path $env:GITHUB_ENV -Value "DEPLOY_MODE=entrypoint"
+            Add-Content -Path $env:GITHUB_ENV -Value "DEPLOY_TASKS=$json"
+            Add-Content -Path $env:GITHUB_ENV -Value "HAS_TASKS=true"
+            return
+          }
+
+          # ── Priority 3: Deploy manifest ─────────────────────────────────
+          #    For workflow_dispatch with run_mode=manifest, OR any push where
+          #    deploy-manifest.json has enabled=true — ALWAYS use it.
+          $useManifest = $false
+          if ($inputRunMode -eq "manifest" -or $env:GITHUB_EVENT_NAME -eq "push") {
+            if (Test-Path $manifestFile) {
+              try {
+                $manifest = Get-Content $manifestFile -Raw | ConvertFrom-Json
+                if ($manifest.enabled -eq $true) {
+                  $useManifest = $true
+                  Write-Host "MODE: Deploy manifest (enabled=true)"
+                } else {
+                  Write-Host "Manifest found but enabled=false. Skipping manifest."
+                }
+              } catch {
+                Write-Host "WARNING: Failed to parse deploy-manifest.json: $($_.Exception.Message)"
+              }
+            }
+          }
+
+          if ($useManifest) {
+            # Optional per-entry env scoping:
+            #   "envs":      ["stg"]  -> run ONLY in these env codes
+            #   "skip_envs": ["stg"]  -> run everywhere EXCEPT these env codes
+            #   "timeout_sec": "14400" -> max seconds the CD waits for this entry (default POLL_TIMEOUT)
+            $currentEnv = $env:ENV_CODE.ToLower()
+            $tasks = @()
+            $skippedForEnv = 0
+            foreach ($nb in $manifest.notebooks) {
+              $onlyEnvs = @()
+              if ($nb.PSObject.Properties['envs'] -and $nb.envs) {
+                $onlyEnvs = @($nb.envs | ForEach-Object { ([string]$_).Trim().ToLower() } | Where-Object { $_ })
+              }
+              $skipEnvs = @()
+              if ($nb.PSObject.Properties['skip_envs'] -and $nb.skip_envs) {
+                $skipEnvs = @($nb.skip_envs | ForEach-Object { ([string]$_).Trim().ToLower() } | Where-Object { $_ })
+              }
+              if (($onlyEnvs.Count -gt 0 -and $onlyEnvs -notcontains $currentEnv) -or ($skipEnvs -contains $currentEnv)) {
+                Write-Host "  [skip: not for env '$currentEnv'] $($nb.path) (envs=[$($onlyEnvs -join ',')] skip_envs=[$($skipEnvs -join ',')])"
+                $skippedForEnv++
+                continue
+              }
+
+              $taskParams = @{ "environment" = $env:ENV_CODE }
+              if ($nb.params) {
+                $nb.params.PSObject.Properties | ForEach-Object {
+                  $taskParams[$_.Name] = [string]$_.Value
+                }
+              }
+              $wave = if ($null -ne $nb.wave) { [int]$nb.wave } else { 0 }
+              $task = @{ path = $nb.path; params = $taskParams; wave = $wave }
+              if ($nb.PSObject.Properties['timeout_sec'] -and $nb.timeout_sec) {
+                $task["timeout_sec"] = [int]$nb.timeout_sec
+              }
+              $tasks += $task
+            }
+            if ($skippedForEnv -gt 0) {
+              Write-Host "  $skippedForEnv manifest entr(y/ies) skipped by envs/skip_envs for '$currentEnv'."
+            }
+
+            if ($tasks.Count -eq 0) {
+              Write-Host "Manifest enabled but no notebooks apply to env '$currentEnv'."
+              Add-Content -Path $env:GITHUB_ENV -Value "HAS_TASKS=false"
+              return
+            }
+
+            $desc = if ($manifest.description) { $manifest.description } else { "No description" }
+            Write-Host "Manifest: $desc"
+            Write-Host "$($tasks.Count) notebook(s):"
+            $tasks | ForEach-Object { Write-Host "  - $($_.path)" }
+
+            $json = $tasks | ConvertTo-Json -Depth 5 -Compress
+            if ($tasks.Count -eq 1) { $json = "[$json]" }
+            Add-Content -Path $env:GITHUB_ENV -Value "DEPLOY_MODE=manifest"
+            Add-Content -Path $env:GITHUB_ENV -Value "DEPLOY_TASKS=$json"
+            Add-Content -Path $env:GITHUB_ENV -Value "HAS_TASKS=true"
+            return
+          }
+
+          # ── Priority 4: Auto-detect (workflow_dispatch only) ────────────
+          if ($inputRunMode -eq "auto_detect") {
+            if (-not $gitAvailable) {
+              Write-Error "auto_detect mode requires git, but git is not available on this runner."
+              Write-Host "Use 'manifest' or 'full_setup' mode instead for this environment."
+              exit 1
+            }
+            Write-Host "MODE: Auto-detect from changed files (workflow_dispatch)"
+
+            # ── Categorize changes: Added / Modified / Deleted ────────────
+            $diffOutput = git diff --name-status HEAD~1 HEAD -- "DataEngineering/AzureDatabrick/"
+            $added = @()
+            $modified = @()
+            $deleted = @()
+
+            foreach ($line in $diffOutput) {
+              if ($line -match '^(A|M|D|R\d*)\t(.+)$') {
+                $status = $matches[1]
+                $file = $matches[2]
+                switch -Wildcard ($status) {
+                  'A'  { $added += $file }
+                  'M'  { $modified += $file }
+                  'D'  { $deleted += $file }
+                  'R*' { $modified += $file }
+                }
+              }
+            }
+
+            Write-Host "═══════════════════════════════════════════════════"
+            Write-Host "  FILE CHANGE ANALYSIS"
+            Write-Host "═══════════════════════════════════════════════════"
+            Write-Host "  Added:    $($added.Count)"
+            Write-Host "  Modified: $($modified.Count)"
+            Write-Host "  Deleted:  $($deleted.Count)"
+
+            if ($added.Count -gt 0) {
+              Write-Host "`n  ADDED FILES:"
+              $added | ForEach-Object { Write-Host "    + $_" }
+            }
+            if ($modified.Count -gt 0) {
+              Write-Host "`n  MODIFIED FILES:"
+              $modified | ForEach-Object { Write-Host "    ~ $_" }
+            }
+            if ($deleted.Count -gt 0) {
+              Write-Host "`n  DELETED FILES (will be removed from workspace via API):"
+              $deleted | ForEach-Object { Write-Host "    - $_" }
+            }
+            Write-Host "═══════════════════════════════════════════════════"
+
+            # Deployable = added + modified (deletions handled by workspace delete API in step 2.7)
+            $deployable = @() + $added + $modified
+            if ($deployable.Count -eq 0) {
+              Write-Host "No deployable files detected."
+              Add-Content -Path $env:GITHUB_ENV -Value "HAS_TASKS=false"
+              return
+            }
+
+            $tasks = @()
+            $base = "DataEngineering/AzureDatabrick/"
+
+            # ── Individual functions ──────────────────────────────────────
+            $fnPattern = $base + "functions/fn_*.py"
+            $fnFiles = $deployable | Where-Object { $_ -like $fnPattern }
+            if ($fnFiles) {
+              foreach ($fnFile in $fnFiles) {
+                $fnName = [System.IO.Path]::GetFileNameWithoutExtension($fnFile)
+                Write-Host "  -> Function: $fnName"
+                $tasks += @{
+                  path = "functions/mof_generic_function_deployer"
+                  params = @{ environment = $env:ENV_CODE; function_name = $fnName }
+                }
+              }
+            }
+
+            # ── Function deployer framework change → deploy ALL ───────────
+            $fnDeployerPattern = $base + "functions/mof_generic_function_deployer*"
+            $fnDeployer = $deployable | Where-Object { $_ -like $fnDeployerPattern }
+            if ($fnDeployer -and -not $fnFiles) {
+              Write-Host "  -> ALL functions (deployer framework changed)"
+              $tasks += @{
+                path = "orchestration/mof_app_entry_point"
+                params = @{ environment = $env:ENV_CODE; single_component = "functions" }
+              }
+            }
+
+            # ── Individual seed data ──────────────────────────────────────
+            $seedPattern = $base + "seed-data/seed_tbl_*.py"
+            $seedFiles = $deployable | Where-Object { $_ -like $seedPattern }
+            if ($seedFiles) {
+              foreach ($seedFile in $seedFiles) {
+                $seedName = [System.IO.Path]::GetFileNameWithoutExtension($seedFile)
+                Write-Host "  -> Seed: $seedName"
+                $tasks += @{
+                  path = "seed-data/$seedName"
+                  params = @{ environment = $env:ENV_CODE; seed_mode = "UPSERT" }
+                }
+              }
+            }
+
+            # ── Individual audit tables ───────────────────────────────────
+            $auditPattern = $base + "audit/[0-9]*.py"
+            $auditFiles = $deployable | Where-Object { $_ -like $auditPattern }
+            if ($auditFiles) {
+              foreach ($auditFile in $auditFiles) {
+                $auditName = [System.IO.Path]::GetFileNameWithoutExtension($auditFile)
+                Write-Host "  -> Audit: $auditName"
+                $tasks += @{
+                  path = "audit/$auditName"
+                  params = @{ environment = $env:ENV_CODE }
+                }
+              }
+            }
+
+            # ── Audit deploy-all framework → deploy ALL tables ────────────
+            $auditAllPattern = $base + "audit/mof_audit_deploy_all*"
+            $auditAll = $deployable | Where-Object { $_ -like $auditAllPattern }
+            if ($auditAll -and -not $auditFiles) {
+              Write-Host "  -> ALL audit tables (orchestrator changed)"
+              $tasks += @{
+                path = "audit/mof_audit_deploy_all"
+                params = @{ environment = $env:ENV_CODE }
+              }
+            }
+
+            # ── Schema changes ────────────────────────────────────────────
+            $schemaFiles = $deployable | Where-Object { $_ -like ($base + "schema/*.py") }
+            if ($schemaFiles) {
+              Write-Host "  -> Schema setup"
+              $tasks += @{
+                path = "orchestration/mof_app_entry_point"
+                params = @{ environment = $env:ENV_CODE; single_component = "schema_setup" }
+              }
+            }
+
+            # ── Model changes ─────────────────────────────────────────────
+            $modelFiles = $deployable | Where-Object { $_ -like ($base + "models/*.py") }
+            if ($modelFiles) {
+              Write-Host "  -> Model deployment"
+              $tasks += @{
+                path = "orchestration/mof_app_entry_point"
+                params = @{ environment = $env:ENV_CODE; single_component = "model_deployment" }
+              }
+            }
+
+            # ── Pipeline changes ──────────────────────────────────────────
+            $pipelineFiles = $deployable | Where-Object { $_ -like ($base + "pipelines/*.py") }
+            if ($pipelineFiles) {
+              Write-Host "  -> Pipeline run"
+              $tasks += @{
+                path = "orchestration/mof_app_entry_point"
+                params = @{ environment = $env:ENV_CODE; single_component = "pipelines" }
+              }
+            }
+
+            # ── Monitoring changes ────────────────────────────────────────
+            $monitorFiles = $deployable | Where-Object { $_ -like ($base + "monitoring/*.py") }
+            if ($monitorFiles) {
+              Write-Host "  -> Monitoring setup"
+              $tasks += @{
+                path = "orchestration/mof_app_entry_point"
+                params = @{ environment = $env:ENV_CODE; single_component = "monitoring" }
+              }
+            }
+
+            # ── Consumption / Materialized Views ──────────────────────────
+            #    mv_definitions/*.sql changes  -> deploy the changed MVs only
+            #    01.mof_mv_deployment.py       -> deployer framework, deploy ALL MVs
+            #    02.mof_mv_daily_refresh.py    -> sync only (scheduled job runs it)
+            $mvSqlPattern = $base + "Consumption/mv_definitions/*.sql"
+            $mvSqlFiles = $deployable | Where-Object { $_ -like $mvSqlPattern }
+            if ($mvSqlFiles) {
+              $mvNames = @()
+              foreach ($sqlFile in $mvSqlFiles) {
+                $mvNames += [System.IO.Path]::GetFileNameWithoutExtension($sqlFile)
+              }
+              $mvList = (($mvNames | Select-Object -Unique) -join ",")
+              Write-Host "  -> Materialized Views: $mvList"
+              $tasks += @{
+                path = "Consumption/01.mof_mv_deployment"
+                params = @{ environment = $env:ENV_CODE; deploy_mvs = $mvList; dry_run = "NO" }
+              }
+            }
+
+            $mvDeployerPattern = $base + "Consumption/01.mof_mv_deployment*"
+            $mvDeployer = $deployable | Where-Object { $_ -like $mvDeployerPattern }
+            if ($mvDeployer -and -not $mvSqlFiles) {
+              Write-Host "  -> ALL Materialized Views (MV deployer framework changed)"
+              $tasks += @{
+                path = "Consumption/01.mof_mv_deployment"
+                params = @{ environment = $env:ENV_CODE; deploy_mvs = "ALL"; dry_run = "NO" }
+              }
+            }
+
+            if ($tasks.Count -eq 0) {
+              Write-Host "No deployable notebooks detected from changed files. Sync only."
+              Add-Content -Path $env:GITHUB_ENV -Value "HAS_TASKS=false"
+              return
+            }
+
+            Write-Host "`nDeployment plan: $($tasks.Count) task(s)"
+            $json = $tasks | ConvertTo-Json -Depth 5 -Compress
+            if ($tasks.Count -eq 1) { $json = "[$json]" }
+            Add-Content -Path $env:GITHUB_ENV -Value "DEPLOY_MODE=auto"
+            Add-Content -Path $env:GITHUB_ENV -Value "DEPLOY_TASKS=$json"
+            Add-Content -Path $env:GITHUB_ENV -Value "HAS_TASKS=true"
+            return
+          }
+
+          # ── Default: Deploy-only (no manifest, no auto-detect) ────────────
+          Write-Host "MODE: Deploy-only (push/merge — push files to workspace, no notebook execution)"
+          Write-Host "To run notebooks, use deploy-manifest.json or workflow_dispatch."
+          Add-Content -Path $env:GITHUB_ENV -Value "HAS_TASKS=false"
+          Add-Content -Path $env:GITHUB_ENV -Value "DEPLOY_MODE=deploy"
+
+      # ── 2.4 Azure Login (UAMI) ─────────────────────────────────────────
+      - name: "2.4 Azure Login (UAMI)"
+        run: |
+          $uami = $env:AZURE_UAMI
+          if (-not $uami) {
+            Write-Error "UAMI Client ID not resolved for '$env:ENV_CODE'. Check step 2.2."
+            exit 1
+          }
+
+          Write-Host ""
+          Write-Host "┌─────────────────────────────────────────────────────────────────┐"
+          Write-Host "│  STEP 2.4 — AZURE AUTHENTICATION (UAMI)                         │"
+          Write-Host "└─────────────────────────────────────────────────────────────────┘"
+          Write-Host "  Environment  : $env:ENV_CODE"
+          Write-Host "  UAMI Client  : $($uami.Substring(0, 8))..."
+          Write-Host "  Subscription : $($env:AZURE_SUBSCRIPTION.Substring(0, 8))..."
+          Write-Host ""
+
+          Write-Host "  [1/3] Authenticating via Managed Identity..."
+          az login --identity --client-id $uami
+
+          Write-Host "  [2/3] Setting subscription context..."
+          az account set --subscription $env:AZURE_SUBSCRIPTION
+
+          Write-Host "  [3/3] Verifying account..."
+          $acct = az account show --query "{name:name, id:id}" -o json | ConvertFrom-Json
+          Write-Host ""
+          Write-Host "  [OK] Authenticated successfully"
+          Write-Host "       Subscription: $($acct.name)"
+          Write-Host "       ID: $($acct.id.Substring(0,8))..."
+          Write-Host ""
+
+      # ── 2.5 Get Databricks AAD Token ────────────────────────────────────
+      - name: "2.5 Get Databricks AAD token"
+        run: |
+          Write-Host ""
+          Write-Host "┌─────────────────────────────────────────────────────────────────┐"
+          Write-Host "│  STEP 2.5 — ACQUIRE DATABRICKS ACCESS TOKEN                     │"
+          Write-Host "└─────────────────────────────────────────────────────────────────┘"
+          Write-Host "  Resource ID: $env:DATABRICKS_RESOURCE_ID"
+          Write-Host ""
+
+          $token = az account get-access-token `
+            --resource $env:DATABRICKS_RESOURCE_ID `
+            --query accessToken -o tsv
+
+          if (-not $token) {
+            Write-Error "Failed to obtain Databricks access token"
+            exit 1
+          }
+
+          Write-Host "::add-mask::$token"
+          Add-Content -Path $env:GITHUB_ENV -Value "DATABRICKS_TOKEN=$token"
+          Write-Host "  [OK] AAD token obtained for Databricks API"
+          Write-Host "       Token length: $($token.Length) chars"
+          Write-Host ""
+
+      # ── 2.6 Deploy Files to CICD_Databricks_MOF ─────────────────────────
+      #  Pushes changed files directly to the env deploy folder
+      #  (/CICD_Databricks_MOF, or /CICD_Databricks_MOF_STG for STG) in the
+      #  Databricks workspace using the Workspace Import API.
+      #
+      #  Handles ALL file operations:
+      #    - ADDED (A):    New files → create folder + import notebook
+      #    - MODIFIED (M): Changed files → overwrite existing notebook
+      #    - DELETED (D):  Removed files → delete from workspace
+      #    - RENAMED (R):  Moved files → delete old path + import new path
+      #    - COPIED (C):   Copied files → import to new location
+      #
+      #  Architecture:
+      #    - /CICD_Databricks_MOF/ is SPN + Admin group only (no individual access)
+      #    - Files are imported via API (no Repos dependency)
+      #    - Deleted files are removed via Workspace Delete API
+      #    - Notebooks execute from this controlled folder
+      - name: "2.6 Detect and categorize file changes"
+        id: detect_changes
+        run: |
+          # Attempt to find git (graceful — falls back to full deploy if unavailable)
+          $gitAvailable = $false
+          if (Get-Command git -ErrorAction SilentlyContinue) {
+            $gitAvailable = $true
+          } else {
+            $gitPaths = @(
+              'C:\Program Files\Git\cmd',
+              'C:\Program Files (x86)\Git\cmd',
+              'C:\ProgramData\chocolatey\bin'
+            )
+            $runnerRoot = $env:GITHUB_WORKSPACE -replace '_work[/\\].*$',''
+            if ($runnerRoot) { $gitPaths += "$runnerRoot\externals\git\cmd" }
+            $gitPaths += @('C:\actions-runner\externals\git\cmd','C:\mof-runner\externals\git\cmd')
+            foreach ($p in $gitPaths) {
+              if (Test-Path "$p\git.exe") { $env:Path += ";$p"; $gitAvailable = $true; break }
+            }
+            if (-not $gitAvailable) {
+              $whereGit = (where.exe git 2>$null) | Select-Object -First 1
+              if ($whereGit) { $env:Path += ";$(Split-Path $whereGit)"; $gitAvailable = $true }
+            }
+            if ($gitAvailable) {
+              Write-Host "  git found at: $((Get-Command git).Source)"
+            } else {
+              Write-Host "  [WARN] git not found — will perform FULL DEPLOY (no diff-based detection)."
+            }
+          }
+          $global:LASTEXITCODE = 0  # Reset exit code from where.exe/native commands
+
+          $targetBase = if ($env:DEPLOY_FOLDER) { $env:DEPLOY_FOLDER } else { "/CICD_Databricks_MOF" }
+          $sourceBase = "DataEngineering/AzureDatabrick"
+
+          # full_sync (manual dispatch) forces a full deploy + downstream reconcile
+          $fullSync = ("${{ github.event.inputs.full_sync }}" -eq 'true')
+          if ($fullSync) { Write-Host "  FULL SYNC requested — deploying ALL files; step 2.7b will delete stale workspace notebooks." }
+
+          Write-Host ""
+          Write-Host "╔═══════════════════════════════════════════════════════════════════╗"
+          Write-Host "║           STEP 2.6 — DETECT FILE CHANGES                         ║"
+          Write-Host "╠═══════════════════════════════════════════════════════════════════╣"
+          Write-Host "║  Target Folder : $targetBase"
+          Write-Host "║  Source Path   : $sourceBase/"
+          Write-Host "║  Workspace     : $env:DATABRICKS_HOST"
+          Write-Host "║  Environment   : $env:ENV_CODE"
+          Write-Host "╚═══════════════════════════════════════════════════════════════════╝"
+          Write-Host ""
+
+          # ── Detect ALL file changes via git diff ────────────────────────
+          Write-Host "┌─────────────────────────────────────────────────────────────────┐"
+          Write-Host "│  FILE CHANGE DETECTION                                          │"
+          Write-Host "└─────────────────────────────────────────────────────────────────┘"
+
+          $added = @(); $modified = @(); $deleted = @()
+          $renamed = @(); $copied = @()
+
+          if (-not $gitAvailable) {
+            Write-Host "  git not available — skipping diff detection."
+            Write-Host "  Will perform FULL DEPLOY of all supported files."
+          } else {
+            $beforeSha = "${{ github.event.before }}"
+            if ($beforeSha -and $beforeSha -ne "0000000000000000000000000000000000000000") {
+              Write-Host "  Comparing: $($beforeSha.Substring(0,8))...$('${{ github.sha }}'.Substring(0,8))"
+              $diffOutput = git diff --name-status $beforeSha ${{ github.sha }} -- "$sourceBase/"
+            } else {
+              Write-Host "  Comparing: HEAD~1..HEAD (first push or force push)"
+              $diffOutput = git diff --name-status HEAD~1 HEAD -- "$sourceBase/"
+            }
+
+          # ── Categorize ALL file operations ──────────────────────────────
+
+            foreach ($line in $diffOutput) {
+              if ($line -match '^R(\d+)\t(.+)\t(.+)$') {
+                $renamed += @{ old = $matches[2]; new = $matches[3]; similarity = $matches[1] }
+              }
+              elseif ($line -match '^C(\d+)\t(.+)\t(.+)$') {
+                $copied += @{ source = $matches[2]; new = $matches[3]; similarity = $matches[1] }
+              }
+              elseif ($line -match '^(A|M|D)\t(.+)$') {
+                switch ($matches[1]) {
+                  'A' { $added += $matches[2] }
+                  'M' { $modified += $matches[2] }
+                  'D' { $deleted += $matches[2] }
+                }
+              }
+            }
+
+            $totalChanges = $added.Count + $modified.Count + $deleted.Count + $renamed.Count + $copied.Count
+            Write-Host ""
+            Write-Host "  ┌────────────────────────────────────────────────────────────┐"
+            Write-Host "  │  CHANGE SUMMARY                                            │"
+            Write-Host "  ├────────────────────┬───────────────────────────────────────┤"
+            Write-Host "  │  NEW FILES (A)     │  $($added.Count) file(s)              │"
+            Write-Host "  │  MODIFIED (M)      │  $($modified.Count) file(s)              │"
+            Write-Host "  │  DELETED (D)       │  $($deleted.Count) file(s)              │"
+            Write-Host "  │  RENAMED (R)       │  $($renamed.Count) file(s)              │"
+            Write-Host "  │  COPIED (C)        │  $($copied.Count) file(s)              │"
+            Write-Host "  ├────────────────────┼───────────────────────────────────────┤"
+            Write-Host "  │  TOTAL CHANGES     │  $totalChanges file(s)              │"
+            Write-Host "  └────────────────────┴───────────────────────────────────────┘"
+
+            # ── Detailed file listing ───────────────────────────────────────
+            $prefix = "$sourceBase/"
+            foreach ($f in $added)    { $short = $f.Replace($prefix,''); Write-Host "  [+] $short" }
+            foreach ($f in $modified) { $short = $f.Replace($prefix,''); Write-Host "  [~] $short" }
+            foreach ($f in $deleted)  { $short = $f.Replace($prefix,''); Write-Host "  [-] $short" }
+            foreach ($r in $renamed)  { $o = $r.old.Replace($prefix,''); $n = $r.new.Replace($prefix,''); Write-Host "  [R] $o -> $n" }
+            foreach ($c in $copied)   { $s = $c.source.Replace($prefix,''); $n = $c.new.Replace($prefix,''); Write-Host "  [C] $s -> $n" }
+          }  # end if ($gitAvailable)
+
+          # ── Filter diff list to supported code extensions & non-excluded folders ──
+          $supportedExtensions = @('.py', '.sql', '.scala', '.r')
+          $excludeFolders = @('dev-tools', 'documentation', 'cicd')
+
+          $rawDeployable = @() + $added + $modified
+          foreach ($r in $renamed) { $rawDeployable += $r.new }
+          foreach ($c in $copied) { $rawDeployable += $c.new }
+
+          $deployable = @()
+          foreach ($f in $rawDeployable) {
+            $ext = [System.IO.Path]::GetExtension($f).ToLower()
+            $rel = $f.Replace("$sourceBase/","").Replace('\','/')
+            $isExcluded = [bool]($excludeFolders | Where-Object { $rel -like "$_/*" -or $rel -like "*/$_/*" })
+            if ($supportedExtensions -contains $ext -and -not $isExcluded) {
+              $deployable += $f
+            }
+          }
+
+          $rawToDelete = @() + $deleted
+          foreach ($r in $renamed) { $rawToDelete += $r.old }
+
+          $toDelete = @()
+          foreach ($f in $rawToDelete) {
+            $ext = [System.IO.Path]::GetExtension($f).ToLower()
+            $rel = $f.Replace("$sourceBase/","").Replace('\','/')
+            $isExcluded = [bool]($excludeFolders | Where-Object { $rel -like "$_/*" -or $rel -like "*/$_/*" })
+            if ($supportedExtensions -contains $ext -and -not $isExcluded) {
+              $toDelete += $f
+            }
+          }
+
+          # ── Ensure notebook files listed in DEPLOY_TASKS are included ────
+          if ($env:DEPLOY_TASKS) {
+            try {
+              $tasks = $env:DEPLOY_TASKS | ConvertFrom-Json
+              if ($tasks -isnot [array]) { $tasks = @($tasks) }
+              foreach ($t in $tasks) {
+                if ($t.path) {
+                  foreach ($ext in $supportedExtensions) {
+                    $candidate = "$sourceBase/$($t.path)$ext" -replace '/+','/'
+                    if (Test-Path $candidate) {
+                      $candidateRel = $candidate.Replace('\','/')
+                      if ($deployable -notcontains $candidateRel) {
+                        Write-Host "  Including manifest/task notebook in deploy list: $candidateRel"
+                        $deployable += $candidateRel
+                      }
+                      break
+                    }
+                  }
+                }
+              }
+            } catch {
+              Write-Host "  [WARN] Could not parse DEPLOY_TASKS for notebook list resolution."
+            }
+          }
+
+          # ── Full deploy fallback ────────────────────────────────────────
+          #    Deploy ALL supported files when:
+          #      - manual full_sync was requested, OR
+          #      - git diff shows 0 supported code changes (first deploy / only manifest/docs changed), OR
+          #      - DEPLOY_MODE is 'manifest' — a manifest run invokes deployer notebooks
+          #        (mof_generic_function_deployer / mof_seed_data_deployer / mof_*_mv_deployment)
+          #        that READ their source files (functions/fn_*.py, seed_tbl_*.py, mv_*.sql) from the
+          #        workspace at runtime. Those source files are NOT the manifest 'path' entries, so a
+          #        diff-only deploy can leave them STALE and the deployer recompiles OLD code. Full
+          #        source deploy guarantees every deployer reads current source. (Import-only; no
+          #        delete — step 2.7b reconcile/delete still runs for full_sync only.)
+          $manifestMode = ($env:DEPLOY_MODE -eq 'manifest')
+          if ($fullSync -or $manifestMode -or ($deployable.Count -eq 0 -and $toDelete.Count -eq 0)) {
+            Write-Host ""
+            if ($fullSync) {
+              Write-Host "  FULL SYNC — deploying ALL supported files in $sourceBase/"
+            } elseif ($manifestMode) {
+              Write-Host "  MANIFEST MODE — deploying ALL supported source files so every deployer notebook"
+              Write-Host "  (functions/seeds/MVs) reads current source, not a stale workspace copy."
+            } else {
+              Write-Host "  No supported code changes detected in diff."
+              Write-Host "  Performing FULL DEPLOY of all supported files in $sourceBase/"
+            }
+            $allFiles = Get-ChildItem -Path $sourceBase -Recurse -File |
+              Where-Object { $supportedExtensions -contains $_.Extension.ToLower() } |
+              Where-Object {
+                $rel = $_.FullName.Replace('\','/').Replace("$((Get-Location).Path.Replace('\','/'))/","").Replace("$sourceBase/","");
+                -not [bool]($excludeFolders | Where-Object { $rel -like "$_/*" -or $rel -like "*/$_/*" })
+              } |
+              Select-Object -ExpandProperty FullName |
+              ForEach-Object { $_.Replace('\','/').Replace((Get-Location).Path.Replace('\','/') + '/','') }
+            $added = @($allFiles)
+            $deployable = @($allFiles)
+            Write-Host "  Found $($deployable.Count) deployable file(s) for full deploy."
+            Write-Host "  Excluded folders: $($excludeFolders -join ', ')"
+          }
+
+          # ── Save lists to files for next step ───────────────────────────
+          $deployable | ConvertTo-Json -Compress | Out-File "deploy-list.json" -Encoding utf8
+          $toDelete   | ConvertTo-Json -Compress | Out-File "delete-list.json" -Encoding utf8
+          @{ added=$added; modified=$modified; renamed=$renamed; copied=$copied } | ConvertTo-Json -Depth 3 -Compress | Out-File "change-categories.json" -Encoding utf8
+
+          # ── Set env vars for counts ─────────────────────────────────────
+          Add-Content -Path $env:GITHUB_ENV -Value "NOTEBOOK_BASE=$targetBase"
+          Add-Content -Path $env:GITHUB_ENV -Value "SOURCE_BASE=$sourceBase"
+          Add-Content -Path $env:GITHUB_ENV -Value "ADDED_FILES=$($added.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "MODIFIED_FILES=$($modified.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "DELETED_FILES=$($deleted.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "RENAMED_FILES=$($renamed.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "COPIED_FILES=$($copied.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "TOTAL_DEPLOY=$($deployable.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "TOTAL_DELETE=$($toDelete.Count)"
+
+          Write-Host ""
+          Write-Host "  [OK] Change detection complete. $($deployable.Count) to deploy, $($toDelete.Count) to delete."
+
+      # ── 2.7 Deploy & Sync Files to Workspace ───────────────────────────
+      - name: "2.7 Deploy files to CICD_Databricks_MOF"
+        id: deploy_files
+        run: |
+          # ── SSL bypass for corporate proxy/SSL inspection on UAT runner ─
+          # Set global ServicePointManager callback & TLS protocols for pwsh 7+
+          [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
+          $PSDefaultParameterValues['Invoke-RestMethod:SkipCertificateCheck'] = $true
+          $PSDefaultParameterValues['Invoke-WebRequest:SkipCertificateCheck'] = $true
+          try {
+            if ([System.Net.WebRequest]::DefaultWebProxy -ne $null) {
+              [System.Net.WebRequest]::DefaultWebProxy.Credentials = [System.Net.CredentialCache]::DefaultCredentials
+            }
+          } catch {}
+
+          $startTime = Get-Date
+          $headers = @{
+            "Authorization" = "Bearer $env:DATABRICKS_TOKEN"
+            "Content-Type"  = "application/json"
+          }
+          $targetBase  = $env:NOTEBOOK_BASE
+          $sourceBase  = $env:SOURCE_BASE
+          $supportedExtensions = @('.py', '.sql', '.scala', '.r')
+
+          Write-Host ""
+          Write-Host "┌─────────────────────────────────────────────────────────────────┐"
+          Write-Host "│  STEP 2.7 — DEPLOY & SYNC FILES TO WORKSPACE                    │"
+          Write-Host "└─────────────────────────────────────────────────────────────────┘"
+
+          # ── SSL connectivity diagnostic ─────────────────────────────────
+          Write-Host "  SSL Diagnostic:"
+          Write-Host "    PowerShell: $($PSVersionTable.PSVersion)"
+          Write-Host "    .NET: $([System.Runtime.InteropServices.RuntimeInformation]::FrameworkDescription)"
+          try {
+            $testUrl = "$env:DATABRICKS_HOST/api/2.0/clusters/list"
+            $null = Invoke-RestMethod -Uri $testUrl -Headers $headers -Method Get -TimeoutSec 15 -SkipCertificateCheck
+            Write-Host "    API connectivity: OK (explicit -SkipCertificateCheck)"
+          } catch {
+            $innerMsg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { "none" }
+            $inner2 = if ($_.Exception.InnerException.InnerException) { $_.Exception.InnerException.InnerException.Message } else { "none" }
+            Write-Host "    API connectivity FAILED:"
+            Write-Host "      Outer: $($_.Exception.Message)"
+            Write-Host "      Inner: $innerMsg"
+            Write-Host "      Inner2: $inner2"
+            Write-Host "    Trying with curl.exe as fallback..."
+            $curlResult = curl.exe -sk -o NUL -w "%{http_code}" "$env:DATABRICKS_HOST/api/2.0/clusters/list" -H "Authorization: Bearer $env:DATABRICKS_TOKEN" 2>&1
+            Write-Host "    curl.exe result: $curlResult"
+          }
+          Write-Host ""
+
+          # ── Identity check ──────────────────────────────────────────────
+          $meUrl = "$env:DATABRICKS_HOST/api/2.0/preview/scim/v2/Me"
+          try {
+            $me = Invoke-RestMethod -Uri $meUrl -Headers $headers -Method Get -TimeoutSec 15 -SkipCertificateCheck
+            Write-Host "  Authenticated as: $($me.displayName) ($($me.userName))"
+          } catch {
+            Write-Host "  [WARN] Could not identify current user: $($_.Exception.Message)"
+          }
+
+          # ── Load file lists from previous step ──────────────────────────
+          $deployable  = Get-Content "deploy-list.json" -Raw | ConvertFrom-Json
+          $toDelete    = Get-Content "delete-list.json" -Raw | ConvertFrom-Json
+          $categories  = Get-Content "change-categories.json" -Raw | ConvertFrom-Json
+
+          # Ensure arrays (single-item JSON deserializes as scalar)
+          if ($deployable -isnot [array]) { $deployable = @($deployable) }
+          if ($toDelete -isnot [array])   { $toDelete = @($toDelete) }
+
+          # ── PHASE 1: Deploy (import) files ──────────────────────────────
+          Write-Host ""
+          Write-Host "  ── PHASE 1: DEPLOYING $($deployable.Count) FILES ──"
+
+          $importUrl = "$env:DATABRICKS_HOST/api/2.0/workspace/import"
+          $mkdirsUrl = "$env:DATABRICKS_HOST/api/2.0/workspace/mkdirs"
+          $deployedCount = 0; $skippedCount = 0
+          $failedDeploy = @(); $createdFolders = @{}; $deployLog = @()
+
+          $deployIndex = 0
+          foreach ($file in $deployable) {
+            $deployIndex++
+            if (-not (Test-Path $file)) {
+              Write-Host "  [$deployIndex/$($deployable.Count)] SKIP (not on disk): $file"
+              $skippedCount++
+              $deployLog += @{ file=$file; action="SKIP"; reason="Not on disk"; target="" }
+              continue
+            }
+            $ext = [System.IO.Path]::GetExtension($file).ToLower()
+            if ($supportedExtensions -notcontains $ext) {
+              Write-Host "  [$deployIndex/$($deployable.Count)] SKIP ($ext): $file"
+              $skippedCount++
+              $deployLog += @{ file=$file; action="SKIP"; reason="Unsupported: $ext"; target="" }
+              continue
+            }
+
+            $language = switch ($ext) { '.py'{"PYTHON"} '.sql'{"SQL"} '.scala'{"SCALA"} '.r'{"R"} }
+
+            $opType = if ($categories.added -contains $file) { "NEW" }
+                      elseif ($categories.modified -contains $file) { "UPDATE" }
+                      else { "DEPLOY" }
+
+            $rel = $file.Replace("$sourceBase/","").Replace("\","/")
+            $folder = [System.IO.Path]::GetDirectoryName($rel).Replace("\","/")
+            $nbName = [System.IO.Path]::GetFileNameWithoutExtension($rel)
+            $targetFolder = ("$targetBase/$folder" -replace '/+','/')
+            $targetPath   = ("$targetBase/$folder/$nbName" -replace '/+','/')
+
+            if (-not $createdFolders.ContainsKey($targetFolder)) {
+              $body = @{ path=$targetFolder } | ConvertTo-Json
+              try { Invoke-RestMethod -Uri $mkdirsUrl -Headers $headers -Method Post -Body $body -TimeoutSec 15 -SkipCertificateCheck | Out-Null }
+              catch { }
+              $createdFolders[$targetFolder] = $true
+            }
+
+            $fileSize = (Get-Item $file).Length
+            $encoded  = [System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($file))
+            $body = @{ content=$encoded; path=$targetPath; language=$language; overwrite=$true; format="SOURCE" } | ConvertTo-Json
+
+            try {
+              Invoke-RestMethod -Uri $importUrl -Headers $headers -Method Post -Body $body -TimeoutSec 30 -SkipCertificateCheck | Out-Null
+              Write-Host "  [$deployIndex/$($deployable.Count)] $opType [$language] $targetPath ($fileSize bytes)"
+              $deployedCount++
+              $deployLog += @{ file=$file; action=$opType; target=$targetPath; language=$language; size=$fileSize }
+            } catch {
+              $err = $_.Exception.Message
+              Write-Host "  [$deployIndex/$($deployable.Count)] FAILED: $targetPath — $err"
+              $failedDeploy += @{ file=$file; target=$targetPath; error=$err }
+              $deployLog += @{ file=$file; action="FAILED"; reason=$err; target=$targetPath }
+            }
+          }
+
+          # ── PHASE 2: Delete removed files ───────────────────────────────
+          Write-Host ""
+          Write-Host "  ── PHASE 2: DELETING $($toDelete.Count) FILES ──"
+
+          $deleteUrl = "$env:DATABRICKS_HOST/api/2.0/workspace/delete"
+          $statusUrl = "$env:DATABRICKS_HOST/api/2.0/workspace/get-status"
+          $deletedCount = 0; $failedDelete = @()
+
+          if ($toDelete.Count -eq 0) { Write-Host "  No files to delete." }
+
+          $delIdx = 0
+          foreach ($file in $toDelete) {
+            $delIdx++
+            $ext = [System.IO.Path]::GetExtension($file).ToLower()
+            if ($supportedExtensions -notcontains $ext) {
+              Write-Host "  [$delIdx/$($toDelete.Count)] SKIP (unsupported): $file"
+              continue
+            }
+            $rel = $file.Replace("$sourceBase/","").Replace("\","/")
+            $nbName = [System.IO.Path]::GetFileNameWithoutExtension($rel)
+            $folder = [System.IO.Path]::GetDirectoryName($rel).Replace("\","/")
+            $targetPath = ("$targetBase/$folder/$nbName" -replace '/+','/')
+
+            $exists = $false
+            try {
+              $chk = @{ path=$targetPath } | ConvertTo-Json
+              Invoke-RestMethod -Uri $statusUrl -Headers $headers -Method Get -Body $chk -TimeoutSec 15 -SkipCertificateCheck | Out-Null
+              $exists = $true
+            } catch {
+              Write-Host "  [$delIdx/$($toDelete.Count)] SKIP (not in workspace): $targetPath"
+              $deployLog += @{ file=$file; action="DELETE-SKIP"; target=$targetPath }
+            }
+
+            if ($exists) {
+              $body = @{ path=$targetPath; recursive=$false } | ConvertTo-Json
+              try {
+                Invoke-RestMethod -Uri $deleteUrl -Headers $headers -Method Post -Body $body -TimeoutSec 15 -SkipCertificateCheck | Out-Null
+                Write-Host "  [$delIdx/$($toDelete.Count)] DELETED: $targetPath"
+                $deletedCount++
+                $deployLog += @{ file=$file; action="DELETED"; target=$targetPath }
+              } catch {
+                $err = $_.Exception.Message
+                Write-Host "  [$delIdx/$($toDelete.Count)] FAILED: $targetPath — $err"
+                $failedDelete += @{ file=$file; target=$targetPath; error=$err }
+                $deployLog += @{ file=$file; action="DELETE-FAILED"; reason=$err; target=$targetPath }
+              }
+            }
+          }
+
+          # ── Results Summary ─────────────────────────────────────────────
+          $duration = (Get-Date) - $startTime
+          Write-Host ""
+          Write-Host "╔═══════════════════════════════════════════════════════════════════╗"
+          Write-Host "║  DEPLOYMENT RESULTS                                               ║"
+          Write-Host "╠═══════════════════════════════════════════════════════════════════╣"
+          Write-Host "║  Deployed : $deployedCount   Deleted : $deletedCount   Skipped : $skippedCount"
+          Write-Host "║  Folders  : $($createdFolders.Count)   Failures: $($failedDeploy.Count + $failedDelete.Count)"
+          Write-Host "║  Duration : $($duration.TotalSeconds.ToString('F1'))s"
+          Write-Host "║  Status   : $(if ($failedDeploy.Count -eq 0) {'SUCCESS'} else {'PARTIAL FAILURE'})"
+          Write-Host "╚═══════════════════════════════════════════════════════════════════╝"
+
+          if ($failedDeploy.Count -gt 0) {
+            foreach ($f in $failedDeploy) { Write-Host "  [FAIL] $($f.target): $($f.error)" }
+          }
+          if ($failedDelete.Count -gt 0) {
+            foreach ($f in $failedDelete) { Write-Host "  [FAIL-DEL] $($f.target): $($f.error)" }
+          }
+
+          if ($failedDeploy.Count -gt 0) {
+            Write-Error "Deployment completed with $($failedDeploy.Count) failure(s)."
+            exit 1
+          }
+
+          # ── Set env vars for subsequent steps ───────────────────────────
+          Add-Content -Path $env:GITHUB_ENV -Value "DEPLOYED_COUNT=$deployedCount"
+          Add-Content -Path $env:GITHUB_ENV -Value "DELETED_COUNT=$deletedCount"
+          Add-Content -Path $env:GITHUB_ENV -Value "SKIPPED_COUNT=$skippedCount"
+          Add-Content -Path $env:GITHUB_ENV -Value "FOLDERS_CREATED=$($createdFolders.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "DEPLOY_FAILURES=$($failedDeploy.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "DELETE_FAILURES=$($failedDelete.Count)"
+          Add-Content -Path $env:GITHUB_ENV -Value "DEPLOY_DURATION=$($duration.TotalSeconds.ToString('F1'))"
+
+          $deployLogJson = $deployLog | ConvertTo-Json -Depth 3 -Compress
+          if ($deployLog.Count -eq 1) { $deployLogJson = "[$deployLogJson]" }
+          if ($deployLog.Count -eq 0) { $deployLogJson = "[]" }
+          $deployLogJson | Out-File -FilePath "deploy-log.json" -Encoding utf8
+
+      # ── 2.7b Reconcile workspace to mirror repo (full_sync only) ─────────
+      #  Deletes NOTEBOOK objects under the env deploy folder that no longer
+      #  exist in the repo, making the workspace an EXACT mirror. Guarded by
+      #  the manual `full_sync` input so a normal push never mass-deletes.
+      #  Scoped to this env's folder only, so a STG full sync never touches
+      #  STG2's /CICD_Databricks_MOF in the shared workspace (and vice versa).
+      #  Use this to clean up files that were moved/renamed outside the git
+      #  diff range (e.g. flat mv_definitions/*.sql -> provision/ + monitoring/).
+      - name: "2.7b Reconcile workspace with repo (full sync)"
+        if: ${{ github.event.inputs.full_sync == 'true' }}
+        run: |
+          [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
+          $PSDefaultParameterValues['Invoke-RestMethod:SkipCertificateCheck'] = $true
+
+          $headers = @{ "Authorization" = "Bearer $env:DATABRICKS_TOKEN"; "Content-Type" = "application/json" }
+          $targetBase = $env:NOTEBOOK_BASE
+          if (-not $targetBase) {
+            Write-Error "NOTEBOOK_BASE not set by step 2.6 — refusing to reconcile an unknown folder."
+            exit 1
+          }
+          $sourceBase = "DataEngineering/AzureDatabrick"
+          $supportedExtensions = @('.py', '.sql', '.scala', '.r')
+          $excludeFolders = @('dev-tools', 'documentation', 'cicd')
+
+          Write-Host ""
+          Write-Host "┌─────────────────────────────────────────────────────────────────┐"
+          Write-Host "│  STEP 2.7b — RECONCILE WORKSPACE TO MIRROR REPO                 │"
+          Write-Host "└─────────────────────────────────────────────────────────────────┘"
+
+          # ── Expected workspace notebook paths, derived from the repo tree ──
+          $expected = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+          $repoRoot = (Get-Location).Path.Replace('\','/')
+          $repoFiles = Get-ChildItem -Path $sourceBase -Recurse -File |
+            Where-Object { $supportedExtensions -contains $_.Extension.ToLower() } |
+            Where-Object {
+              $rel = $_.FullName.Replace('\','/')
+              -not ($excludeFolders | Where-Object { $rel -like "*/$_/*" })
+            }
+          foreach ($f in $repoFiles) {
+            $rel = $f.FullName.Replace('\','/').Replace("$repoRoot/","").Replace("$sourceBase/","")
+            $folder = [System.IO.Path]::GetDirectoryName($rel).Replace('\','/')
+            $nbName = [System.IO.Path]::GetFileNameWithoutExtension($rel)
+            $wsPath = ("$targetBase/$folder/$nbName" -replace '/+','/')
+            [void]$expected.Add($wsPath)
+          }
+          Write-Host "  Expected notebook objects from repo: $($expected.Count)"
+
+          # ── Recursively list every NOTEBOOK object under the CI folder ──
+          $listUrl   = "$env:DATABRICKS_HOST/api/2.0/workspace/list"
+          $deleteUrl = "$env:DATABRICKS_HOST/api/2.0/workspace/delete"
+          $stack = New-Object System.Collections.Stack
+          $stack.Push($targetBase)
+          $wsNotebooks = @()
+          while ($stack.Count -gt 0) {
+            $dir = $stack.Pop()
+            try {
+              $uri = "{0}?path={1}" -f $listUrl, [uri]::EscapeDataString($dir)
+              $resp = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -TimeoutSec 30 -SkipCertificateCheck
+            } catch { continue }
+            foreach ($o in $resp.objects) {
+              if ($o.object_type -eq 'DIRECTORY') { $stack.Push($o.path) }
+              elseif ($o.object_type -eq 'NOTEBOOK') { $wsNotebooks += $o.path }
+            }
+          }
+          Write-Host "  Notebook objects found in workspace: $($wsNotebooks.Count)"
+
+          # ── Delete workspace notebooks not present in the repo ──
+          $recDeleted = 0; $recFailed = @(); $recSkipped = 0
+          foreach ($p in $wsNotebooks) {
+            $relWs = $p.Substring($targetBase.Length).TrimStart('/')
+            $topFolder = ($relWs -split '/')[0]
+            if ($excludeFolders -contains $topFolder) { $recSkipped++; continue }
+            if ($expected.Contains($p)) { continue }
+            Write-Host "  [STALE] $p"
+            try {
+              $body = @{ path=$p; recursive=$false } | ConvertTo-Json
+              Invoke-RestMethod -Uri $deleteUrl -Headers $headers -Method Post -Body $body -TimeoutSec 15 -SkipCertificateCheck | Out-Null
+              $recDeleted++
+            } catch {
+              $recFailed += @{ path=$p; error=$_.Exception.Message }
+              Write-Host "  [FAIL-DEL] $p — $($_.Exception.Message)"
+            }
+          }
+
+          Write-Host ""
+          Write-Host "  Reconcile complete — deleted $recDeleted stale, skipped $recSkipped (excluded), failures $($recFailed.Count)."
+          Add-Content -Path $env:GITHUB_ENV -Value "RECONCILE_DELETED=$recDeleted"
+          Add-Content -Path $env:GITHUB_ENV -Value "RECONCILE_FAILURES=$($recFailed.Count)"
+
+          if ($recFailed.Count -gt 0) {
+            Write-Error "Reconcile completed with $($recFailed.Count) delete failure(s)."
+            exit 1
+          }
+
+      # ── 2.8 Set workspace folder permissions ────────────────────────────
+      #  Grants CAN_MANAGE to the deploying SPN on the env deploy folder
+      #  so that notebook runs (submitted by the same SPN) can access them.
+      - name: "2.8 Set folder permissions for SPN"
+        run: |
+          [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
+          $PSDefaultParameterValues['Invoke-RestMethod:SkipCertificateCheck'] = $true
+          $PSDefaultParameterValues['Invoke-WebRequest:SkipCertificateCheck'] = $true
+          try {
+            if ([System.Net.WebRequest]::DefaultWebProxy -ne $null) {
+              [System.Net.WebRequest]::DefaultWebProxy.Credentials = [System.Net.CredentialCache]::DefaultCredentials
+            }
+          } catch {}
+
+          $headers = @{
+            "Authorization" = "Bearer $env:DATABRICKS_TOKEN"
+            "Content-Type"  = "application/json"
+          }
+          $targetBase = $env:NOTEBOOK_BASE
+
+          Write-Host ""
+          Write-Host "┌─────────────────────────────────────────────────────────────────┐"
+          Write-Host "│  STEP 2.8 — SET FOLDER PERMISSIONS                              │"
+          Write-Host "└─────────────────────────────────────────────────────────────────┘"
+
+          # Get the object_id of the env deploy folder
+          $statusUrl = "$env:DATABRICKS_HOST/api/2.0/workspace/get-status"
+          $statusBody = @{ path = $targetBase } | ConvertTo-Json
+          try {
+            $folderInfo = Invoke-RestMethod -Uri $statusUrl -Headers $headers -Method Get -Body $statusBody -TimeoutSec 15 -SkipCertificateCheck
+            $objectId = $folderInfo.object_id
+            Write-Host "  Folder: $targetBase (object_id: $objectId)"
+          } catch {
+            Write-Host "  [WARN] Could not get folder status: $($_.Exception.Message)"
+            Write-Host "  Skipping permission set — notebook runs may fail if SPN lacks access."
+            exit 0
+          }
+
+          # Get current SPN identity
+          $meUrl = "$env:DATABRICKS_HOST/api/2.0/preview/scim/v2/Me"
+          try {
+            $me = Invoke-RestMethod -Uri $meUrl -Headers $headers -Method Get -TimeoutSec 15 -SkipCertificateCheck
+            $spnId = $me.id
+            $spnName = $me.displayName
+            Write-Host "  SPN: $spnName (id: $spnId)"
+          } catch {
+            Write-Host "  [WARN] Could not identify SPN: $($_.Exception.Message)"
+            exit 0
+          }
+
+          # Set permissions: grant CAN_MANAGE to the SPN on the folder
+          $permUrl = "$env:DATABRICKS_HOST/api/2.0/permissions/directories/$objectId"
+          $permBody = @{
+            access_control_list = @(
+              @{
+                service_principal_name = $me.userName
+                permission_level = "CAN_MANAGE"
+              }
+            )
+          } | ConvertTo-Json -Depth 5
+
+          try {
+            Invoke-RestMethod -Uri $permUrl -Headers $headers -Method Patch -Body $permBody -TimeoutSec 15 -SkipCertificateCheck | Out-Null
+            Write-Host "  [OK] Granted CAN_MANAGE to $spnName on $targetBase"
+          } catch {
+            Write-Host "  [WARN] Permission set failed: $($_.Exception.Message)"
+            Write-Host "  Trying alternative: set permission via PUT..."
+            try {
+              Invoke-RestMethod -Uri $permUrl -Headers $headers -Method Put -Body $permBody -TimeoutSec 15 -SkipCertificateCheck | Out-Null
+              Write-Host "  [OK] Granted CAN_MANAGE via PUT to $spnName on $targetBase"
+            } catch {
+              Write-Host "  [WARN] Both PATCH and PUT failed: $($_.Exception.Message)"
+              Write-Host "  Notebook runs may fail if SPN lacks folder access."
+              Write-Host "  Manual fix: Set CAN_MANAGE on $targetBase for the SPN in Databricks UI."
+            }
+          }
+
+      # ── 2.9 Execute Notebook Runs (Wave-Ordered) ──────────────────────────
+      #  Groups tasks by wave (0, 1, 2, ...) from deploy-manifest.json.
+      #  Submits all tasks in a wave, waits for all to complete,
+      #  then moves to the next wave. This ensures dependency order.
+      - name: "2.9 Execute notebook runs (wave-ordered)"
+        if: env.HAS_TASKS == 'true'
+        run: |
+          [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
+          $PSDefaultParameterValues['Invoke-RestMethod:SkipCertificateCheck'] = $true
+          $PSDefaultParameterValues['Invoke-WebRequest:SkipCertificateCheck'] = $true
+          try {
+            if ([System.Net.WebRequest]::DefaultWebProxy -ne $null) {
+              [System.Net.WebRequest]::DefaultWebProxy.Credentials = [System.Net.CredentialCache]::DefaultCredentials
+            }
+          } catch {}
+
+          $nbStartTime = Get-Date
+          $headers = @{
+            "Authorization" = "Bearer $env:DATABRICKS_TOKEN"
+            "Content-Type"  = "application/json"
+          }
+
+          $deployTasks = $env:DEPLOY_TASKS | ConvertFrom-Json
+          $pollInterval = [int]$env:POLL_INTERVAL
+          $timeout = [int]$env:POLL_TIMEOUT
+          $terminalStates = @("TERMINATED", "SKIPPED", "INTERNAL_ERROR")
+          $allResults = @()
+
+          Write-Host ""
+          Write-Host "╔═══════════════════════════════════════════════════════════════════╗"
+          Write-Host "║           STEP 2.9 — EXECUTE NOTEBOOK RUNS                       ║"
+          Write-Host "╠═══════════════════════════════════════════════════════════════════╣"
+          Write-Host "║  Environment : $env:ENV_CODE"
+          Write-Host "║  Workspace   : $env:DATABRICKS_HOST"
+          Write-Host "║  Mode        : $env:DEPLOY_MODE"
+          Write-Host "║  Notebook Base: $env:NOTEBOOK_BASE"
+          Write-Host "║  Start Time  : $($nbStartTime.ToString('yyyy-MM-dd HH:mm:ss'))"
+          Write-Host "╚═══════════════════════════════════════════════════════════════════╝"
+          Write-Host ""
+
+          # ── Group tasks by wave ─────────────────────────────────────────
+          $waves = @{}
+          foreach ($task in $deployTasks) {
+            $w = if ($null -ne $task.wave) { [int]$task.wave } else { 0 }
+            if (-not $waves.ContainsKey($w)) { $waves[$w] = @() }
+            $waves[$w] += $task
+          }
+          $sortedWaves = $waves.Keys | Sort-Object
+
+          Write-Host "┌─────────────────────────────────────────────────────────────────┐"
+          Write-Host "│  EXECUTION PLAN                                                  │"
+          Write-Host "├─────────────────────────────────────────────────────────────────┤"
+          Write-Host "│  Total Tasks : $($deployTasks.Count)"
+          Write-Host "│  Total Waves : $($sortedWaves.Count) (Waves: $($sortedWaves -join ', '))"
+          Write-Host "│  Poll Interval: ${pollInterval}s | Timeout: ${timeout}s"
+          Write-Host "└─────────────────────────────────────────────────────────────────┘"
+          Write-Host ""
+
+          # List all tasks per wave
+          foreach ($waveNum in $sortedWaves) {
+            $waveTasks = $waves[$waveNum]
+            Write-Host "  Wave $waveNum tasks:"
+            foreach ($t in $waveTasks) {
+              $taskName = if ($t.params -and $t.params.function_name) { $t.params.function_name } else { $t.path }
+              Write-Host "    - $taskName"
+            }
+          }
+          Write-Host ""
+
+          foreach ($waveNum in $sortedWaves) {
+            $waveTasks = $waves[$waveNum]
+            $waveStartTime = Get-Date
+
+            # Wave poll timeout = longest manifest timeout_sec in the wave (default POLL_TIMEOUT)
+            $waveTimeout = $timeout
+            foreach ($t in $waveTasks) {
+              if ($t.timeout_sec -and [int]$t.timeout_sec -gt $waveTimeout) { $waveTimeout = [int]$t.timeout_sec }
+            }
+
+            Write-Host ""
+            Write-Host "┌─────────────────────────────────────────────────────────────────┐"
+            Write-Host "│  WAVE $waveNum — EXECUTING $($waveTasks.Count) TASK(S)                              │"
+            Write-Host "│  Started: $($waveStartTime.ToString('HH:mm:ss'))                                          │"
+            Write-Host "└─────────────────────────────────────────────────────────────────┘"
+
+            # ── Submit all tasks in this wave ─────────────────────────────
+            $waveRunIds = @()
+            $waveRunNames = @{}
+
+            foreach ($task in $waveTasks) {
+              $notebookPath = "$env:NOTEBOOK_BASE/$($task.path)"
+
+              $params = @{}
+              if ($task.params) {
+                $task.params.PSObject.Properties | ForEach-Object {
+                  $params[$_.Name] = [string]$_.Value
+                }
+              }
+              if (-not $params.ContainsKey("environment")) {
+                $params["environment"] = $env:ENV_CODE
+              }
+
+              $fnName = if ($params.ContainsKey("function_name")) { $params["function_name"] } else { $task.path }
+              Write-Host "  Submitting: $fnName"
+
+              # Pin a job-level Standard (CPU) serverless environment so the run does
+              # NOT inherit the notebook's own saved environment (some workspaces have a
+              # GPU base environment attached -> "GPU base environment incompatible with
+              # accelerator (CPU)"). Matches the orchestration job-setup notebooks.
+              $runPayload = @{
+                "run_name" = "CD-$env:ENV_CODE-W${waveNum}-$($task.path.Replace('/','-'))-${{ github.run_number }}"
+                "tasks" = @(@{
+                  "task_key" = "run"
+                  "environment_key" = "Default"
+                  "notebook_task" = @{
+                    "notebook_path" = $notebookPath
+                    "base_parameters" = $params
+                  }
+                })
+                "environments" = @(@{
+                  "environment_key" = "Default"
+                  "spec" = @{
+                    "client" = "1"
+                  }
+                })
+              } | ConvertTo-Json -Depth 10
+
+              $submitUrl = "$env:DATABRICKS_HOST/api/2.1/jobs/runs/submit"
+              try {
+                $resp = Invoke-RestMethod -Uri $submitUrl -Headers $headers -Method Post -Body $runPayload -TimeoutSec 30 -SkipCertificateCheck
+                $runId = $resp.run_id
+                $waveRunIds += $runId
+                $waveRunNames[[string]$runId] = $fnName
+                Write-Host "    Run ID: $runId"
+              } catch {
+                Write-Error "  Failed to submit $fnName : $($_.Exception.Message)"
+                exit 1
+              }
+            }
+
+            # ── Poll until all tasks in this wave complete ────────────────
+            $runStatus = @{}
+            $runUrls = @{}
+            foreach ($id in $waveRunIds) { $runStatus[[string]$id] = "PENDING" }
+
+            Write-Host ""
+            Write-Host "  Waiting for Wave $waveNum ($($waveRunIds.Count) runs, timeout ${waveTimeout}s)..."
+            $elapsed = 0
+
+            while ($elapsed -lt $waveTimeout) {
+              Start-Sleep -Seconds $pollInterval
+              $elapsed += $pollInterval
+
+              $allDone = $true
+              foreach ($runId in $waveRunIds) {
+                $key = [string]$runId
+                if ($runStatus[$key] -ne "PENDING") { continue }
+
+                try {
+                  $apiUrl = "$env:DATABRICKS_HOST/api/2.1/jobs/runs/get?run_id=$runId"
+                  $resp = Invoke-RestMethod -Uri $apiUrl -Headers $headers -Method Get -TimeoutSec 30 -SkipCertificateCheck
+                  $lifecycle = $resp.state.life_cycle_state
+                  $result = $resp.state.result_state
+                  $pageUrl = $resp.run_page_url
+                  $stateMsg = if ($resp.state.state_message) { $resp.state.state_message } else { "" }
+                  $directRunUrl = "$env:DATABRICKS_HOST/#job/0/run/$runId"
+
+                  if ($terminalStates -contains $lifecycle) {
+                    $runStatus[$key] = $result
+                    $runUrls[$key]   = $directRunUrl
+                    $icon = if ($result -eq "SUCCESS") { "OK" } else { "FAIL" }
+                    Write-Host ""
+                    Write-Host "    [$icon] $($waveRunNames[$key]) (Run $runId) - $result"
+                    Write-Host "    Databricks URL : $directRunUrl"
+                    Write-Host "    Workspace URL  : $pageUrl"
+                    if ($result -ne "SUCCESS" -and $stateMsg) {
+                      Write-Host ""
+                      Write-Host "    ╔══════════════════════════════════════════════════════════╗"
+                      Write-Host "    ║  NOTEBOOK ERROR DETAILS                                  ║"
+                      Write-Host "    ╠══════════════════════════════════════════════════════════╣"
+                      $stateMsg -split "`n" | ForEach-Object {
+                        Write-Host "    ║  $_"
+                      }
+                      Write-Host "    ╚══════════════════════════════════════════════════════════╝"
+                      Write-Host ""
+                    }
+                  } else {
+                    $allDone = $false
+                  }
+                } catch {
+                  $allDone = $false
+                }
+              }
+
+              if ($allDone) { break }
+              $pending = ($runStatus.Values | Where-Object { $_ -eq "PENDING" }).Count
+              Write-Host "  [${elapsed}s] Wave $waveNum — $pending run(s) still executing..."
+            }
+
+            # ── Collect wave results ──────────────────────────────────────
+            $waveSuccess = $true
+            foreach ($runId in $waveRunIds) {
+              $key = [string]$runId
+              $st = $runStatus[$key]
+              $url = $runUrls[$key]
+              if ($st -ne "SUCCESS") { $waveSuccess = $false }
+              $allResults += @{ id = $runId; status = $st; url = $url; wave = $waveNum; name = $waveRunNames[$key] }
+            }
+
+            if (-not $waveSuccess) {
+              Write-Host ""
+              Write-Host "  WAVE $waveNum FAILED — stopping pipeline (later waves depend on this)"
+              # Still save partial results for the summary
+              $resultsOut = $allResults | ConvertTo-Json -Compress
+              if ($allResults.Count -eq 1) { $resultsOut = "[$resultsOut]" }
+              Add-Content -Path $env:GITHUB_ENV -Value "RUN_RESULTS=$resultsOut"
+              Write-Error "Wave $waveNum failed. Check Databricks links above."
+              exit 1
+            }
+
+            Write-Host "  Wave $waveNum COMPLETE — all $($waveRunIds.Count) runs succeeded"
+            Write-Host "  Duration: $((Get-Date) - $waveStartTime)"
+          }
+
+          # ── All waves done ──────────────────────────────────────────────
+          $nbEndTime = Get-Date
+          $nbDuration = $nbEndTime - $nbStartTime
+
+          Write-Host ""
+          Write-Host "╔═══════════════════════════════════════════════════════════════════╗"
+          Write-Host "║           NOTEBOOK EXECUTION COMPLETE                             ║"
+          Write-Host "╠═══════════════════════════════════════════════════════════════════╣"
+          Write-Host "║  Total Waves Executed : $($sortedWaves.Count)"
+          Write-Host "║  Total Runs Completed : $($allResults.Count)"
+          Write-Host "║  All Status           : SUCCESS"
+          Write-Host "║  Total Duration       : $($nbDuration.TotalSeconds.ToString('F1'))s"
+          Write-Host "╚═══════════════════════════════════════════════════════════════════╝"
+
+          $resultsOut = $allResults | ConvertTo-Json -Compress
+          if ($allResults.Count -eq 1) { $resultsOut = "[$resultsOut]" }
+          Add-Content -Path $env:GITHUB_ENV -Value "RUN_RESULTS=$resultsOut"
+
+      # ── 2.10 Deployment Summary ─────────────────────────────────────────
+      - name: "2.10 Deployment summary"
+        if: always()
+        shell: powershell
+        env:
+          DEPLOY_JOB_STATUS: ${{ job.status }}
+        run: |
+          $mode = if ($env:DEPLOY_MODE) { $env:DEPLOY_MODE } else { "deploy" }
+          $hasTasks = if ($env:HAS_TASKS -eq "true") { "Yes" } else { "No (deploy files only)" }
+          $deployed = if ($env:DEPLOYED_COUNT) { $env:DEPLOYED_COUNT } else { "0" }
+          $deletedFiles = if ($env:DELETED_COUNT) { $env:DELETED_COUNT } else { "0" }
+          $skipped = if ($env:SKIPPED_COUNT) { $env:SKIPPED_COUNT } else { "0" }
+          $folders = if ($env:FOLDERS_CREATED) { $env:FOLDERS_CREATED } else { "0" }
+          $deployFail = if ($env:DEPLOY_FAILURES) { $env:DEPLOY_FAILURES } else { "0" }
+          $deleteFail = if ($env:DELETE_FAILURES) { $env:DELETE_FAILURES } else { "0" }
+          $duration = if ($env:DEPLOY_DURATION) { "$($env:DEPLOY_DURATION)s" } else { "N/A" }
+          $addedF = if ($env:ADDED_FILES) { $env:ADDED_FILES } else { "0" }
+          $modifiedF = if ($env:MODIFIED_FILES) { $env:MODIFIED_FILES } else { "0" }
+          $deletedF = if ($env:DELETED_FILES) { $env:DELETED_FILES } else { "0" }
+          $renamedF = if ($env:RENAMED_FILES) { $env:RENAMED_FILES } else { "0" }
+          $copiedF = if ($env:COPIED_FILES) { $env:COPIED_FILES } else { "0" }
+
+          $overallStatus = if ($env:DEPLOY_JOB_STATUS -eq 'cancelled') { "CANCELLED" }
+                           elseif ($env:DEPLOY_JOB_STATUS -ne 'success' -or [int]$deployFail -gt 0 -or [int]$deleteFail -gt 0) { "FAILED" }
+                           else { "SUCCESS" }
+          $statusIcon = if ($overallStatus -eq "SUCCESS") { "[PASS]" } else { "[FAIL]" }
+
+          # ── Comprehensive summary ───────────────────────────────────────
+          $summary = @"
+
+          ## 2. Deploy ADB &mdash; $statusIcon $overallStatus
+
+          ### Deployment Configuration
+
+          | Setting | Value |
+          |:--------|:------|
+          | **Environment** | ``$env:ENV_CODE`` |
+          | **Workspace** | ``$env:DATABRICKS_HOST`` |
+          | **Branch** | ``$env:TARGET_BRANCH`` |
+          | **Target Folder** | ``$env:DEPLOY_FOLDER`` |
+          | **Deploy Mode** | ``$mode`` |
+          | **Triggered By** | ``${{ github.actor }}`` |
+          | **Commit** | ``${{ github.sha }}`` |
+          | **Run Number** | ``${{ github.run_number }}`` |
+          | **Duration** | ``$duration`` |
+
+          ### File Operations
+
+          | Operation | Count |
+          |:----------|------:|
+          | Added (A) | $addedF |
+          | Modified (M) | $modifiedF |
+          | Deleted (D) | $deletedF |
+          | Renamed (R) | $renamedF |
+          | Copied (C) | $copiedF |
+
+          ### Deployment Results
+
+          | Metric | Count |
+          |:-------|------:|
+          | Files Deployed | $deployed |
+          | Files Deleted | $deletedFiles |
+          | Files Skipped | $skipped |
+          | Folders Created | $folders |
+          | Deploy Failures | $deployFail |
+          | Delete Failures | $deleteFail |
+          | Notebook Tasks | $hasTasks |
+
+          "@
+
+          # ── Notebook run results with Databricks links ──────────────────
+          if ($env:RUN_RESULTS) {
+            $results = $env:RUN_RESULTS | ConvertFrom-Json
+            $summary += "`n### Notebook Execution Results`n`n"
+            $summary += "| # | Wave | Notebook | Status | Link |`n"
+            $summary += "|--:|:-----|:---------|:-------|:-----|`n"
+            $i = 1
+            foreach ($r in $results) {
+              $st = if ($r.status -eq 'SUCCESS') { '[PASS]' } else { '[FAIL]' }
+              $link = if ($r.url) { "[View]($($r.url))" } else { '-' }
+              $fnName = if ($r.name) { $r.name } else { "Run $($r.id)" }
+              $wave = if ($null -ne $r.wave) { $r.wave } else { '-' }
+              $summary += "| $i | $wave | ``$fnName`` | $st $($r.status) | $link |`n"
+              $i++
+            }
+          }
+
+          # ── Deploy-only note ────────────────────────────────────────────
+          if ($overallStatus -eq 'SUCCESS' -and $env:HAS_TASKS -ne 'true') {
+            $summary += "`n> **Deploy only** &mdash; files pushed to ``$env:DEPLOY_FOLDER``. No notebooks executed.`n"
+            $summary += "> To run notebooks: edit ``deploy-manifest.json`` or use ``workflow_dispatch``.`n"
+          }
+
+          # ── Manifest reminder ────────────────────────────────────────────
+          if ($mode -eq 'manifest') {
+            $summary += "`n> **Note:** Set ``enabled: false`` in ``deploy-manifest.json`` after deployment to prevent re-runs.`n"
+          }
+
+          # ── Access control note ──────────────────────────────────────────
+          $summary += "`n---`n"
+          $summary += "`n> **Access Control:** ``$env:DEPLOY_FOLDER`` is restricted to SPN and Admin group only.`n"
+          $summary += "> No individual user has direct access to this deployment folder.`n"
+
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  #  JOB 3: EMAIL NOTIFICATION
+  # ═══════════════════════════════════════════════════════════════════════════
+  notify:
+    name: "3. Email Notification"
+    needs: [prerequisite, deploy-adb]
+    # Fallback runner so a failed prerequisite (empty runner_label) doesn't
+    # break 'runs-on' evaluation for this always()-run job.
+    runs-on: ${{ needs.prerequisite.outputs.runner_label || 'mof_uat_runner' }}
+    if: always()
+    defaults:
+      run:
+        shell: powershell
+    env:
+      ENV_CODE: ${{ needs.prerequisite.outputs.env_code }}
+      TARGET_BRANCH: ${{ needs.prerequisite.outputs.target_branch }}
+      DEPLOY_FOLDER: ${{ needs.prerequisite.outputs.deploy_folder }}
+
+    steps:
+      - name: "3.1 Send deployment notification email"
+        run: |
+          $deployResult = "${{ needs.deploy-adb.result }}"
+          $envCode = $env:ENV_CODE
+          $branch = $env:TARGET_BRANCH
+          $deployFolder = if ($env:DEPLOY_FOLDER) { $env:DEPLOY_FOLDER } else { "/CICD_Databricks_MOF" }
+          $actor = "${{ github.actor }}"
+          $sha = "${{ github.sha }}"
+          $shortSha = $sha.Substring(0, 8)
+          $runNumber = "${{ github.run_number }}"
+          $runUrl = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          $repoUrl = "${{ github.server_url }}/${{ github.repository }}"
+          $commitUrl = "$repoUrl/commit/$sha"
+          $timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss UTC")
+
+          # ── Determine status styling ────────────────────────────────────
+          $statusText = if ($deployResult -eq "success") { "SUCCESSFUL" }
+                        elseif ($deployResult -eq "failure") { "FAILED" }
+                        elseif ($deployResult -eq "cancelled") { "CANCELLED" }
+                        else { "UNKNOWN" }
+
+          $statusColor = switch ($deployResult) {
+            "success"   { "#28a745" }
+            "failure"   { "#dc3545" }
+            "cancelled" { "#ffc107" }
+            default     { "#6c757d" }
+          }
+
+          $statusIcon = switch ($deployResult) {
+            "success"   { "&#9989;" }
+            "failure"   { "&#10060;" }
+            "cancelled" { "&#9888;" }
+            default     { "&#8505;" }
+          }
+
+          $envDisplay = $envCode.ToUpper()
+          $envColor = switch ($envCode) {
+            "dev"  { "#17a2b8" }
+            "qa"   { "#fd7e14" }
+            "uat"  { "#6f42c1" }
+            "prod" { "#dc3545" }
+            default { "#6c757d" }
+          }
+
+          # ── Build professional HTML email ───────────────────────────────
+          $htmlBody = @"
+          <!DOCTYPE html>
+          <html>
+          <head>
+            <meta charset="utf-8">
+            <style>
+              body { font-family: 'Segoe UI', Arial, sans-serif; margin: 0; padding: 0; background-color: #f4f4f4; }
+              .container { max-width: 700px; margin: 20px auto; background: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+              .header { background: #00338D; padding: 24px 32px; }
+              .header h1 { color: #ffffff; margin: 0; font-size: 20px; font-weight: 600; }
+              .header .subtitle { color: #b3cce6; font-size: 13px; margin-top: 4px; }
+              .status-bar { padding: 16px 32px; background: $statusColor; color: #ffffff; font-size: 16px; font-weight: 600; }
+              .content { padding: 24px 32px; }
+              .section { margin-bottom: 24px; }
+              .section-title { font-size: 14px; font-weight: 700; color: #00338D; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 12px; padding-bottom: 6px; border-bottom: 2px solid #e9ecef; }
+              table { width: 100%; border-collapse: collapse; font-size: 13px; }
+              table th { background: #f8f9fa; padding: 10px 12px; text-align: left; font-weight: 600; color: #495057; border-bottom: 1px solid #dee2e6; }
+              table td { padding: 10px 12px; border-bottom: 1px solid #f1f3f5; color: #212529; }
+              table tr:last-child td { border-bottom: none; }
+              .badge { display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: 11px; font-weight: 600; }
+              .badge-env { background: $envColor; color: #fff; }
+              .badge-success { background: #d4edda; color: #155724; }
+              .badge-failure { background: #f8d7da; color: #721c24; }
+              .btn { display: inline-block; padding: 10px 20px; background: #00338D; color: #ffffff; text-decoration: none; border-radius: 4px; font-size: 13px; font-weight: 600; margin-right: 8px; }
+              .btn-secondary { background: #6c757d; }
+              .footer { padding: 16px 32px; background: #f8f9fa; font-size: 11px; color: #6c757d; border-top: 1px solid #e9ecef; }
+              .metric { text-align: center; padding: 12px; }
+              .metric-value { font-size: 24px; font-weight: 700; color: #00338D; }
+              .metric-label { font-size: 11px; color: #6c757d; text-transform: uppercase; }
+              .metrics-grid { display: table; width: 100%; }
+              .metrics-row { display: table-row; }
+              .metrics-cell { display: table-cell; text-align: center; padding: 12px; width: 25%; }
+            </style>
+          </head>
+          <body>
+            <div class="container">
+              <!-- Header -->
+              <div class="header">
+                <h1>KPMG Member of the Firm — DataEngineering Deployment</h1>
+                <div class="subtitle">Automated CI/CD Pipeline Notification</div>
+              </div>
+
+              <!-- Status Bar -->
+              <div class="status-bar">
+                $statusIcon Deployment $statusText — $envDisplay Environment
+              </div>
+
+              <!-- Content -->
+              <div class="content">
+
+                <!-- Deployment Info -->
+                <div class="section">
+                  <div class="section-title">Deployment Details</div>
+                  <table>
+                    <tr><th width="35%">Environment</th><td><span class="badge badge-env">$envDisplay</span></td></tr>
+                    <tr><th>Branch</th><td><code>$branch</code></td></tr>
+                    <tr><th>Commit</th><td><a href="$commitUrl"><code>$shortSha</code></a></td></tr>
+                    <tr><th>Triggered By</th><td>$actor</td></tr>
+                    <tr><th>Trigger Type</th><td>${{ github.event_name }}</td></tr>
+                    <tr><th>Run Number</th><td>#$runNumber</td></tr>
+                    <tr><th>Timestamp</th><td>$timestamp</td></tr>
+                    <tr><th>Target Folder</th><td><code>$deployFolder</code></td></tr>
+                    <tr><th>Workspace</th><td>${{ vars.DEV_MOF_ADB_URL }}</td></tr>
+                  </table>
+                </div>
+
+                <!-- Metrics -->
+                <div class="section">
+                  <div class="section-title">Deployment Metrics</div>
+                  <table>
+                    <tr>
+                      <th>Metric</th>
+                      <th>Value</th>
+                    </tr>
+                    <tr><td>Files Deployed (New + Updated)</td><td><strong>${{ env.DEPLOYED_COUNT }}</strong></td></tr>
+                    <tr><td>Files Deleted</td><td><strong>${{ env.DELETED_COUNT }}</strong></td></tr>
+                    <tr><td>Files Skipped</td><td>${{ env.SKIPPED_COUNT }}</td></tr>
+                    <tr><td>Folders Created</td><td>${{ env.FOLDERS_CREATED }}</td></tr>
+                    <tr><td>Deploy Duration</td><td>${{ env.DEPLOY_DURATION }}s</td></tr>
+                  </table>
+                </div>
+
+                <!-- File Operations Breakdown -->
+                <div class="section">
+                  <div class="section-title">File Operations Breakdown</div>
+                  <table>
+                    <tr><th>Operation</th><th>Count</th><th>Description</th></tr>
+                    <tr><td>&#10133; New Files</td><td>${{ env.ADDED_FILES }}</td><td>New notebooks added to workspace</td></tr>
+                    <tr><td>&#9999; Modified</td><td>${{ env.MODIFIED_FILES }}</td><td>Existing notebooks updated</td></tr>
+                    <tr><td>&#10060; Deleted</td><td>${{ env.DELETED_FILES }}</td><td>Notebooks removed from workspace</td></tr>
+                    <tr><td>&#10145; Renamed</td><td>${{ env.RENAMED_FILES }}</td><td>Notebooks moved/renamed</td></tr>
+                    <tr><td>&#128203; Copied</td><td>${{ env.COPIED_FILES }}</td><td>Notebooks duplicated to new path</td></tr>
+                  </table>
+                </div>
+
+                <!-- Action Buttons -->
+                <div class="section" style="text-align: center; padding-top: 8px;">
+                  <a href="$runUrl" class="btn">View Pipeline Run</a>
+                  <a href="$commitUrl" class="btn btn-secondary">View Commit</a>
+                </div>
+
+              </div>
+
+              <!-- Footer -->
+              <div class="footer">
+                <p><strong>KPMG MOF DataEngineering</strong> — Automated Deployment Pipeline</p>
+                <p>This is an automated notification from GitHub Actions. Do not reply to this email.</p>
+                <p>Pipeline: DataEngineering-CD | Repository: ${{ github.repository }} | Run: #$runNumber</p>
+                <p style="margin-top: 8px; font-style: italic;">Access Control: $deployFolder is restricted to SPN and Admin group only.</p>
+              </div>
+            </div>
+          </body>
+          </html>
+          "@
+
+          # ── Email configuration ────────────────────────────────────────
+          $emailFrom = "${{ vars.DEPLOY_EMAIL_FROM }}"
+          $emailTo = "${{ vars.DEPLOY_EMAIL_TO }}"
+
+          # Fallback defaults if vars not configured
+          if (-not $emailFrom) { $emailFrom = "mof-cicd-noreply@kpmg.com" }
+          if (-not $emailTo) { $emailTo = "${{ github.actor }}@kpmg.com" }
+
+          # ── Send email via SMTP or available method ─────────────────────
+          Write-Host "╔═══════════════════════════════════════════════════════════════════╗"
+          Write-Host "║           STEP 3.1 — SEND DEPLOYMENT NOTIFICATION                ║"
+          Write-Host "╠═══════════════════════════════════════════════════════════════════╣"
+          Write-Host "║  Status     : $statusText"
+          Write-Host "║  Environment: $envDisplay"
+          Write-Host "║  From       : $emailFrom"
+          Write-Host "║  To         : $emailTo"
+          Write-Host "╚═══════════════════════════════════════════════════════════════════╝"
+
+          $subject = "[$statusText] DataEngineering Deployment — $envDisplay | Run #$runNumber | $shortSha"
+
+          # Attempt to send via Send-MailMessage (available on self-hosted runners with SMTP relay)
+          $smtpServer = "${{ vars.SMTP_SERVER }}"
+          if ($smtpServer) {
+            try {
+              $emailToList = $emailTo -split '[;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+              Send-MailMessage `
+                -From $emailFrom `
+                -To $emailToList `
+                -Subject $subject `
+                -Body $htmlBody `
+                -BodyAsHtml `
+                -SmtpServer $smtpServer `
+                -Port 25 `
+                -ErrorAction Stop
+              Write-Host "  [OK] Email sent successfully to: $emailTo"
+            } catch {
+              Write-Host "  [WARN] Failed to send email via SMTP: $($_.Exception.Message)"
+              Write-Host "  Saving email report as artifact instead..."
+              $htmlBody | Out-File -FilePath "deployment-report.html" -Encoding utf8
+            }
+          } else {
+            Write-Host "  [INFO] SMTP_SERVER variable not configured. Saving report as artifact."
+            Write-Host "         To enable email: Add SMTP_SERVER variable in GitHub Actions settings."
+            $htmlBody | Out-File -FilePath "deployment-report.html" -Encoding utf8
+          }
+
+          # Always save the report for archival
+          $htmlBody | Out-File -FilePath "deployment-report.html" -Encoding utf8
+
+      - name: "3.2 Upload deployment report"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-report-${{ needs.prerequisite.outputs.env_code }}-${{ github.run_number }}
+          path: deployment-report.html
+          retention-days: 30

@@ -8,7 +8,7 @@ permissions:
 on:
   push:
     branches:
-      - kicsapi
+      - dev
       - d2
       - QA
       - UAT
@@ -45,12 +45,71 @@ jobs:
   # 1. INITIALIZE: Determine Env, Suffix, & Runner
   # ==========================================
   initialize:
-    name: "Initialize Environment"
-    uses: ./.github/workflows/Standard-Environment.yml
-    with:
-      target_environment: ${{ inputs.environment || github.ref_name }}
+    runs-on: ubuntu-latest
+    outputs:
+      env_name: ${{ steps.set-context.outputs.env_name }}
+      suffix: ${{ steps.set-context.outputs.suffix }}
+      runner: ${{ steps.set-context.outputs.runner }}
+      dr_env_name: ${{ steps.set-context.outputs.dr_env_name }}
+      dr_suffix: ${{ steps.set-context.outputs.dr_suffix }}
+      dr_runner: ${{ steps.set-context.outputs.dr_runner }}
+    steps:
+      - id: set-context
+        run: |
+          BRANCH="${{ github.ref_name }}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            BRANCH="${{ inputs.environment }}"
+          fi
+
+          if [[ "$BRANCH" == "main" || "$BRANCH" == "PROD" ]]; then
+            echo "env_name=PROD" >> $GITHUB_OUTPUT
+            echo "suffix=_PROD" >> $GITHUB_OUTPUT
+            echo "runner=mof_stg_runner" >> $GITHUB_OUTPUT
+            echo "dr_env_name=PROD_DR" >> $GITHUB_OUTPUT
+            echo "dr_suffix=_PROD_DR" >> $GITHUB_OUTPUT
+            echo "dr_runner=mof_stg_runner" >> $GITHUB_OUTPUT
+          elif [[ "$BRANCH" == "STG" ]]; then
+            echo "env_name=STG" >> $GITHUB_OUTPUT
+            echo "suffix=_STG" >> $GITHUB_OUTPUT
+            echo "runner=mof_uat_runner" >> $GITHUB_OUTPUT
+          elif [[ "$BRANCH" == "STG2" ]]; then
+            echo "env_name=STG2" >> $GITHUB_OUTPUT
+            echo "suffix=_STG2" >> $GITHUB_OUTPUT
+            echo "runner=mof_stg_runner" >> $GITHUB_OUTPUT
+          elif [[ "$BRANCH" == "UAT" ]]; then
+            echo "env_name=UAT" >> $GITHUB_OUTPUT
+            echo "suffix=_UAT" >> $GITHUB_OUTPUT
+            echo "runner=mof_uat_runner" >> $GITHUB_OUTPUT
+          elif [[ "$BRANCH" == "QA" ]]; then
+            echo "env_name=QA" >> $GITHUB_OUTPUT
+            echo "suffix=_QA" >> $GITHUB_OUTPUT
+            echo "runner=MOF_Runner" >> $GITHUB_OUTPUT
+          elif [[ "$BRANCH" == "d2" ]]; then
+            echo "env_name=D2" >> $GITHUB_OUTPUT
+            echo "suffix=_D2" >> $GITHUB_OUTPUT
+            echo "runner=MOF_Runner" >> $GITHUB_OUTPUT
+          else
+            echo "env_name=dev" >> $GITHUB_OUTPUT
+            echo "suffix=" >> $GITHUB_OUTPUT
+            echo "runner=MOF_Runner" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Prerequisite Summary
+        run: |
+          {
+            echo "## 1. Prerequisite - [PASS]"
+            echo ""
+            echo "| Setting | Value |"
+            echo "|---|---|"
+            echo "| Environment | ${{ steps.set-context.outputs.env_name }} |"
+            echo "| Branch | ${{ github.ref_name }} |"
+            echo "| Runner | ${{ steps.set-context.outputs.runner }} |"
+            echo "| Trigger | ${{ github.event_name }} |"
+            echo "| Actor | ${{ github.actor }} |"
+            echo "| Commit | ${{ github.sha }} |"
+          } >> $GITHUB_STEP_SUMMARY
   dr-gate:
-    name: "Evaluate DR Gate"
+    name: "1 | DR Gate"
     needs: initialize
     runs-on: ubuntu-latest
     outputs:
@@ -85,9 +144,9 @@ jobs:
   # ==========================================
   # 2. CI: SECURITY SCANS (Mend & Fortify)
   # ==========================================
-  mend-scan:
+  Mend-Scan:
     needs: initialize
-    name: "Mend Scan (${{ needs.initialize.outputs.env_name }})"
+    name: Mend Scan (${{ needs.initialize.outputs.env_name }})
     if: vars[format('RUN_MEND_KICS{0}', needs.initialize.outputs.suffix)] == 'true'
     runs-on: windows-latest
     steps:
@@ -112,9 +171,9 @@ jobs:
           name: mend-scan-logs
           path: whitesource
 
-  create-fortify-package:
+  Create-Fortify-Package:
     needs: initialize
-    name: "Fortify Package (${{ needs.initialize.outputs.env_name }})"
+    name: Create Fortify Package (${{ needs.initialize.outputs.env_name }})
     if: vars[format('RUN_FOD_KICS{0}', needs.initialize.outputs.suffix)] == 'true'
     runs-on: windows-latest
     steps:
@@ -138,9 +197,8 @@ jobs:
           name: KICSSearchService-package
           path: FortifyScanPackage.zip
 
-  fortify-scan:
-    name: "Fortify Scan (${{ needs.initialize.outputs.env_name }})"
-    needs: [initialize, create-fortify-package]
+  Fortify-Scan:
+    needs: [initialize, Create-Fortify-Package]
     if: vars[format('RUN_FOD_KICS{0}', needs.initialize.outputs.suffix)] == 'true'
     runs-on: Fortify-Runner
     steps:
@@ -153,7 +211,7 @@ jobs:
 
       # 1. Submit the package to ScanCentral and capture the job token
       - name: Run ScanCentral SAST
-        id: scancentral-submit
+        id: scancentral_step
         shell: powershell
         run: |
           $output = scancentral -sscurl https://fortify.us.kworld.kpmg.com/ssc -ssctoken ${{ secrets.FORTIFY_TOKEN }} start `
@@ -167,12 +225,12 @@ jobs:
 
       # 2. Poll until the scan completes AND the FPR has finished uploading to SSC
       - name: Wait for Job Completion
-        id: wait-for-scan
+        id: wait_step
         if: success()
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $TOKEN = '${{ steps.scancentral-submit.outputs.job_token }}'
+          $TOKEN = '${{ steps.scancentral_step.outputs.job_token }}'
           if ([string]::IsNullOrWhiteSpace($TOKEN)) {
             throw "ScanCentral job token is empty. Check the 'Run ScanCentral SAST' step output."
           }
@@ -209,7 +267,7 @@ jobs:
 
       # 3. Authenticate and export SSC results to SARIF via FCLI
       - name: Export SSC Results to SARIF
-        id: export-sarif
+        id: export_sarif
         if: success()
         shell: powershell
         run: |
@@ -218,8 +276,8 @@ jobs:
           fcli ssc session logout
 
       # 4. Fix SARIF artifactLocation.uri paths for manually-created (non-submodule) folders.
-      - name: Fix SARIF File Paths
-        id: fix-sarif-file-paths
+      - name: Fix SARIF file paths
+        id: fix_sarif_file_paths
         if: success() && env.CODE_FOLDER != ''
         shell: powershell
         run: |
@@ -298,28 +356,88 @@ jobs:
   # 3. CI: ACR BUILD
   # ==========================================
   acr-build:
-    name: "Build Image (${{ needs.initialize.outputs.env_name }})"
-    needs: [initialize, mend-scan, fortify-scan]
+    needs: [initialize, Mend-Scan, Fortify-Scan]
     if: |
       always() && 
-      (needs.mend-scan.result == 'success' || needs.mend-scan.result == 'skipped') &&
-      (needs.fortify-scan.result == 'success' || needs.fortify-scan.result == 'skipped')
-    uses: ./.github/workflows/Standard-ACR-Build.yml
-    with:
-      runner: ${{ needs.initialize.outputs.runner }}
-      suffix: ${{ needs.initialize.outputs.suffix }}
-      registry: ${{ vars[format('ACR_NAME{0}', needs.initialize.outputs.suffix)] }}
-      image_name: ${{ vars.IMAGE_NAME_KICSSearchService }}
-      dockerfile: Api/KPMG.MOF.KICSSearchService.API/Dockerfile
-      build_context: Api
-      base_version: '1.0'
-    secrets: inherit
+      (needs.Mend-Scan.result == 'success' || needs.Mend-Scan.result == 'skipped') &&
+      (needs.Fortify-Scan.result == 'success' || needs.Fortify-Scan.result == 'skipped')
+    runs-on: ${{ needs.initialize.outputs.runner }}
+    outputs:
+      image_tag: ${{ steps.tag.outputs.image_tag }}
+    env:
+      ACR_NAME: ${{ vars[format('ACR_NAME{0}', needs.initialize.outputs.suffix)] }}
+      IMAGE_NAME: ${{ vars.IMAGE_NAME_KICSSearchService }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Azure Login
+        run: az login --identity --client-id ${{ secrets[format('AZURE_UAMI_CLIENT_ID{0}', needs.initialize.outputs.suffix)] }}
+      - name: Set Subscription
+        run: az account set --subscription ${{ secrets[format('AZURE_SUBSCRIPTION_ID{0}', needs.initialize.outputs.suffix)] }}
+      # - id: tag
+      #   shell: powershell
+      #   run: |
+      #     $imageTag = "$($env:BASE_VERSION).${{ github.run_number }}".Trim()
+      #     "image_tag=$imageTag" >> $env:GITHUB_OUTPUT
+
+      - id: tag
+        shell: powershell
+        run: |
+          $imageTag = "$($env:BASE_VERSION).${{ github.run_number }}".Trim()      
+          "IMAGE_TAG=$imageTag" >> $env:GITHUB_ENV
+          "image_tag=$imageTag" >> $env:GITHUB_OUTPUT
+          
+      - name: Debug Image Variables
+        shell: powershell
+        run: |
+          Write-Host "================ DEBUG ================="
+          Write-Host "ACR_NAME   : $env:ACR_NAME"
+          Write-Host "IMAGE_NAME : $env:IMAGE_NAME"
+          Write-Host "IMAGE_TAG  : $env:IMAGE_TAG"
+          Write-Host "========================================"
+      
+          if (-not $env:IMAGE_NAME -or $env:IMAGE_NAME -match '^\d') {
+            Write-Error "IMAGE_NAME is invalid: $env:IMAGE_NAME"
+            exit 1
+          }
+      - name: ACR Build
+        shell: powershell
+        run: |
+          $imageName = ($env:IMAGE_NAME -replace '\r|\n','').Trim()
+          $imageTag  = ($env:IMAGE_TAG  -replace '\r|\n','').Trim()   # use the computed tag
+      
+          $image = "$($imageName):$($imageTag)"
+      
+          Write-Host "FINAL IMAGE = [$image]"
+      
+          az acr build `
+            --registry $env:ACR_NAME `
+            --image $image `
+            --file Api/KPMG.MOF.KICSSearchService.API/Dockerfile `
+            --build-arg container_registry=$($env:ACR_NAME) `
+            Api
+    
+      # - name: ACR Build
+      #   shell: powershell
+      #   run: |
+      #     az acr build `
+      #       --registry $env:ACR_NAME `
+      #       --image "$($env:IMAGE_NAME):$($env:IMAGE_TAG)" `
+      #       --file Api/KPMG.MOF.KICSSearchService.API/Dockerfile `
+      #       --build-arg container_registry=$($env:ACR_NAME) `
+      #       Api
+
+      - name: Build Summary
+        shell: powershell
+        run: |
+          $image = "$($env:IMAGE_NAME):$($env:IMAGE_TAG)"
+          Write-Host "ACR Build Completed Successfully"
+          Write-Host "Image:"
+          Write-Host "$($env:ACR_NAME).azurecr.io/$image"
 
   # ==========================================
   # 4. CD: DEPLOY TO CONTAINER APP
   # ==========================================
   deploy-aca:
-    name: "Deploy Container App (${{ needs.initialize.outputs.env_name }})"
     needs: [initialize, acr-build]
     if: |
       always() &&
@@ -463,32 +581,64 @@ jobs:
   # ==========================================
   # GROUP 5: DR DEPLOYMENT & VERIFY
   # ==========================================
-  build-dr-acr:
-    name: "Build DR Image (${{ needs.initialize.outputs.dr_env_name }})"
+  import-dr-acr:
+    name: "5 | DR Import Image"
     needs: [initialize, dr-gate, acr-build, deploy-aca]
     if: |
       always() &&
       needs.dr-gate.outputs.enabled == 'true' &&
       needs.acr-build.result == 'success' &&
       needs.deploy-aca.result == 'success'
-    uses: ./.github/workflows/Standard-DR-ACR-Build.yml
-    with:
-      runner: ${{ needs.initialize.outputs.dr_runner }}
-      environment_name: ${{ needs.initialize.outputs.dr_env_name }}
-      suffix: ${{ needs.initialize.outputs.dr_suffix }}
-      registry: ${{ vars[format('ACR_NAME{0}', needs.initialize.outputs.dr_suffix)] }}
-      image_name: ${{ vars.IMAGE_NAME_KICSSearchService }}
-      dockerfile: Api/KPMG.MOF.KICSSearchService.API/Dockerfile
-      build_context: Api
-      image_tag: ${{ needs.acr-build.outputs.image_tag }}
-    secrets: inherit
+    runs-on: ${{ needs.initialize.outputs.dr_runner }}
+    environment: ${{ needs.initialize.outputs.dr_env_name }}
+    env:
+      SRC_ACR: ${{ vars[format('ACR_NAME{0}', needs.initialize.outputs.suffix)] }}
+      DR_ACR: ${{ vars[format('ACR_NAME{0}', needs.initialize.outputs.dr_suffix)] }}
+      IMAGE_NAME: ${{ vars.IMAGE_NAME_KICSSearchService }}
+      IMAGE_TAG: ${{ needs.acr-build.outputs.image_tag }}
+    steps:
+      - name: Azure Login
+        run: |
+          az login --identity --client-id ${{ secrets[format('AZURE_UAMI_CLIENT_ID{0}', needs.initialize.outputs.suffix)] }}
+          az account set --subscription ${{ secrets[format('AZURE_SUBSCRIPTION_ID{0}', needs.initialize.outputs.suffix)] }}
+
+      # Server-side copy of the image built once in acr-build. No rebuild; digest is preserved.
+      - name: Import Image to DR ACR
+        shell: powershell
+        run: |
+          az acr import --name $env:DR_ACR `
+            --source "$($env:SRC_ACR).azurecr.io/$($env:IMAGE_NAME):$($env:IMAGE_TAG)" `
+            --image "$($env:IMAGE_NAME):$($env:IMAGE_TAG)" --force
+
+      - name: Verify Digest Match
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ref = "$($env:IMAGE_NAME):$($env:IMAGE_TAG)"
+          $prodDigest = az acr repository show --name $env:SRC_ACR --image $ref --query digest -o tsv
+          $drDigest   = az acr repository show --name $env:DR_ACR  --image $ref --query digest -o tsv
+          if ($prodDigest -ne $drDigest) {
+            throw "Digest mismatch. PROD=$prodDigest DR=$drDigest"
+          }
+          $lines = @(
+            "## 5.1 Import Image to DR ACR - [PASS]"
+            ""
+            "| Setting | Value |"
+            "|---|---|"
+            "| Source | $($env:SRC_ACR).azurecr.io |"
+            "| Target | $($env:DR_ACR).azurecr.io |"
+            "| Image | $ref |"
+            "| Digest | $drDigest |"
+          )
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
+
   deploy-dr-aca:
-    name: "Deploy DR Container App (${{ needs.initialize.outputs.dr_env_name }})"
-    needs: [initialize, dr-gate, acr-build, build-dr-acr]
+    name: "5 | DR Deploy & Verify"
+    needs: [initialize, dr-gate, acr-build, import-dr-acr]
     if: |
       always() &&
       needs.dr-gate.outputs.enabled == 'true' &&
-      needs.build-dr-acr.result == 'success'
+      needs.import-dr-acr.result == 'success'
     runs-on: ${{ needs.initialize.outputs.dr_runner }}
     environment: ${{ needs.initialize.outputs.dr_env_name }}
     env:
@@ -591,7 +741,7 @@ jobs:
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($rows -join "`n")
 
   validate-dr:
-    name: "Validate DR Deployment (${{ needs.initialize.outputs.dr_env_name }})"
+    name: "5 | DR Validate"
     needs: [initialize, dr-gate, acr-build, deploy-dr-aca]
     if: |
       always() &&

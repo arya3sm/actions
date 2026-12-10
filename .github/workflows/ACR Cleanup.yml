@@ -1,0 +1,324 @@
+name: ACR Cleanup
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target Environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - D2
+          - QA
+          - UAT
+          - STG
+          - STG2 
+          - PROD
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acr-cleanup-${{ github.event.inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+
+  initialize:
+    name: "Initialize Environment"
+    runs-on: ubuntu-latest
+
+    outputs:
+      env_name: ${{ steps.set-context.outputs.env_name }}
+      suffix: ${{ steps.set-context.outputs.suffix }}
+      runner: ${{ steps.set-context.outputs.runner }}
+      keep_count: ${{ steps.retention.outputs.keep_count }}
+
+    steps:
+
+      - id: set-context
+        shell: pwsh
+        run: |
+
+          $environment = "${{ github.event.inputs.environment }}"
+
+          switch ($environment) {
+
+            "dev" {
+              "env_name=dev" >> $env:GITHUB_OUTPUT
+              "suffix=" >> $env:GITHUB_OUTPUT
+              "runner=MOF_Runner" >> $env:GITHUB_OUTPUT
+            }
+
+            "D2" {
+              "env_name=D2" >> $env:GITHUB_OUTPUT
+              "suffix=_D2" >> $env:GITHUB_OUTPUT
+              "runner=MOF_Runner" >> $env:GITHUB_OUTPUT
+            }
+
+            "QA" {
+              "env_name=QA" >> $env:GITHUB_OUTPUT
+              "suffix=_QA" >> $env:GITHUB_OUTPUT
+              "runner=MOF_Runner" >> $env:GITHUB_OUTPUT
+            }
+
+            "UAT" {
+              "env_name=UAT" >> $env:GITHUB_OUTPUT
+              "suffix=_UAT" >> $env:GITHUB_OUTPUT
+              "runner=mof_uat_runner" >> $env:GITHUB_OUTPUT
+            }
+
+            "STG" {
+              "env_name=STG" >> $env:GITHUB_OUTPUT
+              "suffix=_STG" >> $env:GITHUB_OUTPUT
+              "runner=mof_uat_runner" >> $env:GITHUB_OUTPUT
+            }
+
+            "STG2" {
+              "env_name=STG2" >> $env:GITHUB_OUTPUT
+              "suffix=_STG2" >> $env:GITHUB_OUTPUT
+              "runner=mof_stg_runner" >> $env:GITHUB_OUTPUT
+            }
+
+            "PROD" {
+              "env_name=PROD" >> $env:GITHUB_OUTPUT
+              "suffix=_PROD" >> $env:GITHUB_OUTPUT
+              "runner=mof_stg_runner" >> $env:GITHUB_OUTPUT
+            }
+
+            default {
+              throw "Unsupported environment: $environment"
+            }
+          }
+
+      - name: Prerequisite Summary
+        shell: pwsh
+        run: |
+          $lines = @(
+            "## 1. Prerequisite - [PASS]"
+            ""
+            "| Setting | Value |"
+            "|---|---|"
+            "| Environment | ${{ steps.set-context.outputs.env_name }} |"
+            "| Runner | ${{ steps.set-context.outputs.runner }} |"
+            "| Trigger | ${{ github.event_name }} |"
+            "| Actor | ${{ github.actor }} |"
+            "| Commit | ${{ github.sha }} |"
+          )
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
+
+      - id: retention
+        shell: pwsh
+        run: |
+
+          $envName = "${{ steps.set-context.outputs.env_name }}"
+
+          switch ($envName) {
+
+            "dev" { "keep_count=15" >> $env:GITHUB_OUTPUT }
+            "D2"  { "keep_count=15" >> $env:GITHUB_OUTPUT }
+
+            "QA"  { "keep_count=20" >> $env:GITHUB_OUTPUT }
+            "UAT" { "keep_count=20" >> $env:GITHUB_OUTPUT }
+
+            "STG" { "keep_count=30" >> $env:GITHUB_OUTPUT }
+            "STG2" { "keep_count=50" >> $env:GITHUB_OUTPUT }
+
+            "PROD" { "keep_count=50" >> $env:GITHUB_OUTPUT }
+          }
+
+      - name: Retention Summary
+        shell: pwsh
+        run: |
+          $lines = @(
+            "| Keep Count | ${{ steps.retention.outputs.keep_count }} |"
+          )
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
+
+  cleanup:
+    name: "Cleanup Old ACR Images"
+    needs: initialize
+
+    runs-on: ${{ needs.initialize.outputs.runner }}
+
+    env:
+      ACR_NAME: ${{ vars[format('ACR_NAME{0}', needs.initialize.outputs.suffix)] }}
+      KEEP_COUNT: ${{ needs.initialize.outputs.keep_count }}
+
+    steps:
+
+      - name: Azure Login
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          az login --identity `
+            --client-id "${{ secrets[format('AZURE_UAMI_CLIENT_ID{0}', needs.initialize.outputs.suffix)] }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Azure login failed (az exit code $LASTEXITCODE)."
+          }
+
+          az account set `
+            --subscription "${{ secrets[format('AZURE_SUBSCRIPTION_ID{0}', needs.initialize.outputs.suffix)] }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Setting the Azure subscription failed (az exit code $LASTEXITCODE)."
+          }
+
+      - name: Cleanup Old ACR Images
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $Repositories = @(
+            "mof-gateway-api",
+            "mof-kicssearchservice-api",
+            "mof-kpmgig-ui",
+            "mof-preacquisitionworkflow",
+            "mof-sentinel-searchservice-api",
+            "mof-kpmgusers-ui",
+            "mof-kpmgrm-ui",
+            "mof-common-api",
+            "mof-queuemessage-api"
+          )
+
+          Write-Host "=========================================="
+          Write-Host "ACR Name: $env:ACR_NAME"
+          Write-Host "Keep Count: $env:KEEP_COUNT"
+          Write-Host "=========================================="
+
+          $Results = @()
+
+          foreach ($Repo in $Repositories) {
+
+            Write-Host ""
+            Write-Host "Processing Repository: $Repo"
+
+            $Found = 0
+            $Deleted = 0
+            $Failed = 0
+            $Kept = 0
+            $Status = "OK"
+
+            try {
+
+              $ManifestJson = az acr manifest list-metadata `
+                --registry $env:ACR_NAME `
+                --name $Repo `
+                --orderby time_desc `
+                --output json
+              $ManifestExitCode = $LASTEXITCODE
+              if ($ManifestExitCode -ne 0) {
+                throw "Listing manifests failed for $Repo (az exit code $ManifestExitCode)."
+              }
+              $Manifests = $ManifestJson | ConvertFrom-Json
+
+              if ($null -eq $Manifests) {
+                Write-Host "No manifests found"
+                $Status = "No manifests"
+              }
+              else {
+
+                $Found = $Manifests.Count
+                $ImagesToDelete = $Manifests | Select-Object -Skip ([int]$env:KEEP_COUNT)
+                $Kept = $Found - $ImagesToDelete.Count
+
+                if ($ImagesToDelete.Count -eq 0) {
+                  Write-Host "Nothing to delete"
+                  $Status = "Nothing to delete"
+                }
+                else {
+
+                  foreach ($Image in $ImagesToDelete) {
+
+                    $Digest = $Image.digest
+
+                    Write-Host "Deleting: $Repo@$Digest"
+
+                    az acr repository delete `
+                      --name $env:ACR_NAME `
+                      --image "$Repo@$Digest" `
+                      --yes
+
+                    $DeleteExitCode = $LASTEXITCODE
+                    if ($DeleteExitCode -ne 0) {
+                      $Failed++
+                      $Status = "Failed"
+                      Write-Host "::error::Failed to delete $Repo@$Digest (az exit code $DeleteExitCode)."
+                    }
+                    else {
+                      $Deleted++
+                    }
+                  }
+                }
+              }
+
+            }
+            catch {
+              Write-Host "Failed processing $Repo"
+              Write-Host $_
+              $Status = "Failed"
+            }
+
+            $Results += [PSCustomObject]@{
+              Repo    = $Repo
+              Found   = $Found
+              Kept    = $Kept
+              Deleted = $Deleted
+              Failed  = $Failed
+              Status  = $Status
+            }
+          }
+
+          Write-Host ""
+          Write-Host "Cleanup completed."
+
+          $TotalFound   = ($Results | Measure-Object -Property Found -Sum).Sum
+          $TotalDeleted = ($Results | Measure-Object -Property Deleted -Sum).Sum
+          $TotalDeleteFailures = ($Results | Measure-Object -Property Failed -Sum).Sum
+          $TotalKept    = ($Results | Measure-Object -Property Kept -Sum).Sum
+          $TotalFailed  = ($Results | Where-Object { $_.Status -eq "Failed" }).Count
+          $SummaryStatus = if ($TotalFailed -eq 0) { "[PASS] SUCCESS" } else { "[FAIL] FAILED" }
+
+          $Lines = @(
+            "## 2. ACR Cleanup summary"
+            ""
+            "### 2. Cleanup - $SummaryStatus"
+            ""
+            "**Cleanup Configuration**"
+            ""
+            "| Setting | Value |"
+            "|---|---|"
+            "| Environment | ${{ needs.initialize.outputs.env_name }} |"
+            "| ACR | $env:ACR_NAME |"
+            "| Keep Count | $env:KEEP_COUNT |"
+            "| Triggered By | ${{ github.actor }} |"
+            "| Run Number | ${{ github.run_number }} |"
+            ""
+            "**Cleanup Results**"
+            ""
+            "| Metric | Count |"
+            "|---|---|"
+            "| Repositories Processed | $($Results.Count) |"
+            "| Total Manifests Found | $TotalFound |"
+            "| Total Images Kept | $TotalKept |"
+            "| Total Images Deleted | $TotalDeleted |"
+            "| Image Deletions Failed | $TotalDeleteFailures |"
+            "| Repositories Failed | $TotalFailed |"
+            ""
+            "**Per-Repository Breakdown**"
+            ""
+            "| Repository | Found | Kept | Deleted | Delete Failures | Status |"
+            "|---|---|---|---|---|---|"
+          )
+
+          foreach ($r in $Results) {
+            $Lines += "| $($r.Repo) | $($r.Found) | $($r.Kept) | $($r.Deleted) | $($r.Failed) | $($r.Status) |"
+          }
+
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($Lines -join "`n")
+
+          if ($TotalFailed -gt 0) {
+            throw "ACR cleanup failed for $TotalFailed repositories. See the cleanup summary for details."
+          }
